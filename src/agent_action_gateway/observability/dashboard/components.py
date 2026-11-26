@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from html import escape
@@ -116,10 +117,83 @@ def status_badge(status: str) -> str:
     return badge(status or "unknown", status_kind(status))
 
 
-def state_badge(state: str) -> str:
-    kind = {"done": "ok", "resolved": "ok", "pending": "wait", "failed": "bad",
-            "unknown": "wait"}.get(state, "")
-    return badge(state or "unknown", kind)
+#: A receipt's state in a person's words, and the badge it gets.
+_OUTCOMES = {
+    "done": ("Done", "ok"),
+    "resolved": ("Done, confirmed", "ok"),
+    "pending": ("Unknown", "wait"),
+    "unknown": ("Unknown", "wait"),
+    "failed": ("Did not happen", "bad"),
+}
+
+
+def outcome_badge(state: str) -> str:
+    label, kind = _OUTCOMES.get(state, (state or "unknown", ""))
+    return badge(label, kind)
+
+
+def visible_text(text: str) -> str:
+    """Text with unprintable characters written as codes.
+
+    A tool or a server can send characters a person cannot see and a model
+    still reads, so nothing is allowed to hide from the person.
+    """
+    return "".join(c if c.isprintable() or c in "\n\t" else f"\\u{ord(c):04x}" for c in text)
+
+
+def readable_result(text: str) -> str:
+    """A stored result as a person would read it.
+
+    An MCP answer made only of text shows that text; JSON is indented. Anything
+    else is shown as stored, so no part of an answer is left out.
+    """
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return visible_text(text)
+    if isinstance(value, dict) and set(value) <= {"content", "isError"}:
+        parts = value.get("content")
+        if isinstance(parts, list) and parts and all(
+            isinstance(p, dict) and set(p) == {"type", "text"} and p["type"] == "text"
+            for p in parts
+        ):
+            joined = "\n".join(str(p["text"]) for p in parts)
+            if value.get("isError"):
+                joined = f"Error: {joined}"
+            try:
+                value = json.loads(joined)
+            except (ValueError, RecursionError):
+                return visible_text(joined)
+    if isinstance(value, str):
+        return visible_text(value)
+    return visible_text(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def call_line(arguments: Mapping[str, Any], size: int = 90) -> str:
+    """The arguments of one call on one line. One argument shows its value only."""
+    if not arguments:
+        return "<span class='none'>no arguments</span>"
+    pairs = [
+        (key, value if isinstance(value, str) else json.dumps(value, default=str))
+        for key, value in sorted(arguments.items())
+    ]
+    text = pairs[0][1] if len(pairs) == 1 else " · ".join(f"{k}: {v}" for k, v in pairs)
+    return escape(short_text(" ".join(visible_text(text).split()), size))
+
+
+def call_block(arguments: dict) -> str:
+    """The arguments of one call in full, for the person who decides on it."""
+    if not arguments:
+        return "<p class='meta'>This call takes no arguments.</p>"
+    if len(arguments) == 1:
+        ((name, value),) = arguments.items()
+        if isinstance(value, str):
+            # One text, such as SQL: its name, then the text as written.
+            return (
+                f"<p class='hint'>{escape(name)}</p>"
+                f"<pre>{escape(visible_text(value))}</pre>"
+            )
+    return f"<pre>{args_html(arguments)}</pre>"
 
 
 def empty_note(message: str) -> str:

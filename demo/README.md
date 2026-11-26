@@ -59,8 +59,8 @@ Needs Docker, `python3` and a Claude account.
 ./run.sh down       # delete the databases and records (keeps the Claude login)
 ```
 
-In the agent, ask: `Read TASK.md and do the task.` Approve in the dashboard when
-it stops, then tell it to continue.
+In the agent, ask: `Read TASK.md and do the task.` When it stops, approve in the
+dashboard (enter your name and tick the box), then tell it to continue.
 
 The scripts that recorded the videos are kept out of this repository. The
 agent's words are not scripted, so each run differs.

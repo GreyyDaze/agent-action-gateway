@@ -62,7 +62,8 @@ main{flex:1;overflow-y:auto;min-width:0;position:relative}
 h1{font-size:24px;font-weight:700;letter-spacing:-.015em;margin:0}
 h2{font-size:17px;font-weight:600;margin:0 0 12px;display:flex;align-items:center;gap:8px}
 h2 .icon{color:var(--text-muted)}
-h3{font-size:13px;font-weight:600;color:var(--text-body);margin:16px 0 4px}
+h3{font-size:14px;font-weight:600;color:var(--text-main);margin:20px 0 6px}
+.hint{font-size:13px;color:var(--text-muted);margin:-2px 0 8px}
 .lede{color:var(--text-muted);margin:4px 0 16px}
 .group{margin-top:24px;scroll-margin-top:16px}
 .stack{display:flex;flex-direction:column;gap:12px}
@@ -107,6 +108,21 @@ details.step .when{color:var(--text-muted);font-size:13px;font-variant-numeric:t
 .kv dt{color:var(--text-muted);font-weight:500}
 .kv dd{margin:0;min-width:0}
 
+/* What the agent read: one row each, the result and its proof on opening. */
+.reads{--bs-list-group-border-radius:10px;--bs-list-group-border-color:var(--border-card);
+  --bs-list-group-item-padding-x:14px;--bs-list-group-item-padding-y:10px}
+details.read > summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:14px}
+details.read > summary > .icon{color:var(--text-muted);transition:transform .15s}
+details.read[open] > summary > .icon{transform:rotate(90deg)}
+.read-name{flex:1 1 18rem;min-width:0;display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline}
+.read-name code{font-size:13px;font-weight:600;color:var(--text-main);overflow-wrap:anywhere}
+.read-args{font-size:13px;color:var(--text-muted);overflow-wrap:anywhere}
+.read .flags{display:flex;flex-wrap:wrap;gap:6px}
+.read .when{font-size:13px;color:var(--text-muted);min-width:7rem;text-align:right}
+.tech{font-size:12px;color:var(--text-muted);margin:8px 0 0;overflow-wrap:anywhere}
+.quote{border-left:3px solid var(--wait-border);padding:4px 0 4px 12px;font-size:14px;
+  white-space:pre-wrap;overflow-wrap:anywhere}
+
 .table-wrap{border:1px solid var(--border-card);border-radius:14px;overflow:auto;
   background:var(--surface);box-shadow:var(--shadow-card)}
 .table{font-size:14px;margin:0;--bs-table-bg:var(--surface)}
@@ -115,8 +131,12 @@ details.step .when{color:var(--text-muted);font-size:13px;font-variant-numeric:t
 .table th{font-size:13px;font-weight:500;color:var(--text-muted);background:#FAFAFB;
   white-space:nowrap}
 .table tbody tr:last-child > *{border-bottom:0}
-.preview{display:block;max-width:22rem;font-size:13px;color:var(--text-body);
-  overflow-wrap:anywhere}
+.preview{display:block;max-width:26rem;font-size:13px;color:var(--text-muted);
+  margin-top:2px;overflow-wrap:anywhere;white-space:normal}
+.table td.wide{min-width:16rem;width:45%}
+.table td code{font-weight:600;color:var(--text-main)}
+.table td details > summary{margin-top:2px}
+.table td pre{max-width:34rem}
 .empty{display:flex;align-items:center;justify-content:center;gap:8px;min-height:96px;
   color:var(--text-muted);font-size:14px;border:1px dashed var(--border-card);border-radius:14px;
   padding:12px 20px;text-align:center;margin:0}
@@ -126,6 +146,8 @@ details.step .when{color:var(--text-muted);font-size:13px;font-variant-numeric:t
   --bs-alert-border-color:var(--wait-border)}
 .alert-success{--bs-alert-bg:var(--ok-bg);--bs-alert-color:var(--ok);
   --bs-alert-border-color:var(--ok-bg)}
+.alert-danger{--bs-alert-bg:var(--bad-bg);--bs-alert-color:var(--bad);
+  --bs-alert-border-color:var(--bad-bg)}
 
 form.act{margin-top:20px;padding-top:16px;border-top:1px solid var(--border-layout)}
 .form-label{font-size:13px;font-weight:600;color:var(--text-body);margin-bottom:4px}
@@ -157,5 +179,9 @@ form.act:has(input[name=approver]:invalid) .btn{opacity:.45;pointer-events:none}
   .sidebar{width:auto;border-right:0;border-bottom:1px solid var(--border-layout);max-height:40vh}
   .canvas{padding:16px 16px 48px}
   .card.item{padding:16px}
+  /* A read on a narrow screen: the arrow beside the call, flags and time under it. */
+  details.read > summary{display:grid;grid-template-columns:auto minmax(0,1fr)}
+  details.read .flags,details.read .when{grid-column:2;text-align:left}
+  details.read .flags:empty{display:none}
 }
 @media print{.sidebar,.topbar,form.act{display:none}}

@@ -10,17 +10,18 @@ from typing import Any
 from agent_action_gateway.guards.redaction import redact
 from agent_action_gateway.observability.dashboard.components import (
     approval_link,
-    args_html,
     badge,
+    call_block,
     csrf_field,
     empty_note,
     expires_text,
     group_html,
     icon_svg,
     meta_item,
+    outcome_badge,
     risk_badge,
     run_link,
-    state_badge,
+    visible_text,
     when_text,
 )
 from agent_action_gateway.observability.dashboard.evidence import approval_evidence, approved_with
@@ -91,7 +92,7 @@ def _render_approvals(pending: list[Approval]) -> str:
             + meta_item("clock", escape(expires_text(item.expires_at)), when_text(item.expires_at))
             + "</div>"
             "<h3>What will run</h3>"
-            f"<pre>{args_html(redact(dict(item.arguments)))}</pre>"
+            + call_block(redact(dict(item.arguments)))
             + approval_evidence(context)
             + form
             + "</div>"
@@ -149,15 +150,15 @@ def _render_held(
             "<div class='card item'>"
             "<div class='item-head'>"
             f"<span class='item-title mono'>{escape(str(receipt.get('action') or ''))}</span>"
-            f"{state_badge(str(receipt.get('state') or ''))}"
+            f"{outcome_badge(str(receipt.get('state') or ''))}"
             "</div>"
             "<div class='meta'>"
-            + meta_item("alert", escape(str(receipt.get('state_meaning') or '')))
+            + meta_item("alert", "no clear result came back")
             + meta_item("hash", run_link(run_id))
             + meta_item("clock", "since " + escape(when_text(receipt.get('created_at'))))
             + "</div>"
             "<h3>What was sent</h3>"
-            f"<pre>{args_html(redact(receipt.get('arguments') or {}))}</pre>"
+            + call_block(redact(receipt.get('arguments') or {}))
             + who
             + form
             + "</div>"
@@ -173,9 +174,7 @@ def _visible(value: Any) -> str:
     """
     text = value if isinstance(value, str) else json.dumps(value, indent=2, sort_keys=True,
                                                            ensure_ascii=False, default=str)
-    return "".join(
-        c if c.isprintable() or c in "\n\t" else f"\\u{ord(c):04x}" for c in text
-    )
+    return visible_text(text)
 
 
 def _definition_change(why: str, before: dict | None, after: dict | None) -> str:

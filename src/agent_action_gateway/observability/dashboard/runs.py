@@ -11,14 +11,18 @@ from agent_action_gateway.guards.redaction import redact
 from agent_action_gateway.observability.dashboard.components import (
     approval_link,
     badge,
+    call_block,
+    call_line,
     clock_text,
     empty_note,
     group_html,
     icon_svg,
     json_html,
+    outcome_badge,
+    readable_result,
+    short_text,
     short_when,
     spend_text,
-    state_badge,
     status_badge,
     status_kind,
     table_html,
@@ -159,14 +163,50 @@ def _who(receipt: Mapping[str, Any], approvals: Mapping[str, Approval], settled:
     lines = []
     used = approvals.get(str(receipt.get("approval_id") or ""))
     if used is not None:
-        lines.append(
-            f"Approved by {escape(str(used.approver or '—'))}<br>"
-            f"{approval_link(used.approval_id)}"
-        )
+        lines.append(approval_link(used.approval_id, f"Approved by {used.approver or '—'}"))
     by = settled.get(str(receipt.get("intent_key") or ""))
     if by:
         lines.append(f"Settled by {escape(str(by.get('by') or '—'))}")
     return "<br>".join(lines) or "<span class='none'>no approval linked</span>"
+
+
+def _outcome(receipt: Mapping[str, Any]) -> str:
+    """What happened, then the result in a few words or what to do next."""
+    state = str(receipt.get("state") or "")
+    answer = str(receipt.get("provider_ref") or "")
+    if receipt.get("needs_review"):
+        note = "<a href='/'>Settle it in Needs you</a>"
+    elif answer:
+        note = escape(short_text(" ".join(readable_result(answer).split()), 70))
+    else:
+        note = ""
+    return outcome_badge(state) + (f"<span class='preview'>{note}</span>" if note else "")
+
+
+def _call(receipt: Mapping[str, Any]) -> str:
+    """The call, readable at a glance; everything recorded about it on opening."""
+    arguments = redact(receipt.get("arguments") or {})
+    answer = str(receipt.get("provider_ref") or "")
+    result = f"<h3>Result</h3><pre>{escape(readable_result(answer))}</pre>" if answer else ""
+    return (
+        f"<code>{escape(str(receipt.get('action') or ''))}</code>"
+        f"<span class='preview mono'>{call_line(arguments)}</span>"
+        "<details><summary class='meta'><u>Details</u></summary>"
+        f"<h3>Arguments</h3>{call_block(arguments)}{result}"
+        f"<p class='tech mono'>record {escape(str(receipt.get('step_id') or ''))} · "
+        f"effect {escape(str(receipt.get('effect_key') or '—'))}</p></details>"
+    )
+
+
+def _time(receipt: Mapping[str, Any]) -> str:
+    created, updated = receipt.get("created_at"), receipt.get("updated_at")
+    shown = f"<span title='{escape(when_text(created))}'>{escape(clock_text(created))}</span>"
+    if updated and clock_text(updated) != clock_text(created):
+        shown += (
+            f"<div class='meta' title='{escape(when_text(updated))}'>"
+            f"changed {escape(clock_text(updated))}</div>"
+        )
+    return shown
 
 
 def _render_receipts(view: dict, approvals: Mapping[str, Approval]) -> str:
@@ -175,30 +215,16 @@ def _render_receipts(view: dict, approvals: Mapping[str, Approval]) -> str:
             "No side-effect receipts for this run. Reads do not create one; "
             "a destructive action always does."
         )
-    rows = []
-    for receipt in view["receipts"]:
-        state = str(receipt.get("state") or "")
-        created, updated = receipt.get("created_at"), receipt.get("updated_at")
-        when = escape(when_text(created))
-        if updated and when_text(updated) != when_text(created):
-            when += f"<div class='meta'>changed {escape(when_text(updated))}</div>"
-        rows.append(
-            "<tr>"
-            f"<td><code>{escape(str(receipt.get('action') or ''))}</code>"
-            f"<div class='meta'>{escape(str(receipt.get('step_id') or ''))}</div></td>"
-            f"<td>{state_badge(state)}"
-            f"<div class='meta'>{escape(receipt['state_meaning'])}</div></td>"
-            f"<td class='text-nowrap'>{when}</td>"
-            f"<td class='text-nowrap'>{_who(receipt, approvals, view.get('settled') or {})}</td>"
-            f"<td class='mono'>{escape(str(receipt.get('effect_key') or '—'))}"
-            f"<div class='meta'>{escape(str(receipt.get('provider_ref') or ''))}</div></td>"
-            f"<td><details><summary class='meta'><u>show</u></summary>"
-            f"<pre>{json_html(redact(receipt.get('arguments') or {}))}</pre></details></td>"
-            "</tr>"
-        )
-    return table_html(
-        ("Action", "State", "When", "Who", "Effect / reference", "Arguments"), "".join(rows)
+    rows = "".join(
+        "<tr>"
+        f"<td class='wide'>{_call(receipt)}</td>"
+        f"<td>{_outcome(receipt)}</td>"
+        f"<td class='text-nowrap'>{_who(receipt, approvals, view.get('settled') or {})}</td>"
+        f"<td class='text-nowrap'>{_time(receipt)}</td>"
+        "</tr>"
+        for receipt in view["receipts"]
     )
+    return table_html(("Call", "Outcome", "Decided by", "Time"), rows)
 
 
 def run_page(view: dict, approvals: Mapping[str, Approval]) -> str:

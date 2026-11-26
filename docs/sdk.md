@@ -507,8 +507,12 @@ proxy or your sessions write to.
 | Page | Shows | A person can |
 |---|---|---|
 | **Needs you** | approvals waiting (the call with secrets hidden, risk, environment, the run that asked, and their [evidence](#evidence-for-the-reviewer): what the gateway collected, and the agent's claim apart); held actions from every run, with who approved them and that evidence; MCP tools waiting, with what changed in their definition | approve once or deny; settle a held action ("it happened", with an optional reference, or "it did not happen"); accept a tool's new definition |
-| **Runs** | the newest run by default (pick another in the sidebar, listed by time): why it stopped if it reached a limit, steps, blocked steps, receipts, model calls, tokens, cost; a timeline that names what happened, the tool and the time; receipts with their time, who approved and who settled them; limits and gate verdicts | read the evidence |
-| **Approval history** | the newest 50 approvals given or denied, across runs (**Show all** lists every one): the call, risk, environment, run, decision, who, when, whether it was used, and a short summary of its evidence. **Open** shows one approval in full: the arguments, the result on its receipt and the evidence | see who let what run |
+| **Runs** | the newest run by default (pick another in the sidebar, listed by time): why it stopped if it reached a limit, steps, blocked steps, receipts, model calls, tokens, cost; a timeline that names what happened, the tool and the time; receipts as the call, its outcome (**Done**, **Did not happen**, **Unknown**), who decided and when, with the full arguments and result under **Details**; limits and gate verdicts | read the evidence |
+| **Approval history** | the newest 50 approvals given or denied, across runs (**Show all** lists every one): the call, risk, environment, run, decision, who, when, whether it was used, and a short summary of its evidence. **Open** shows one approval in full: the answer first, then the arguments, what came of it and the evidence | see who let what run |
+
+On an approval, each read is one row (the call and how long before the request).
+Stale reads, outside content and changed copies are counted above the list.
+Opening a row shows the result, its size and its SHA-256 fingerprint.
 
 Each decision asks for your name and a ticked box ("I checked ..."), and the
 buttons stay grey until they are filled in. **Deny** needs the name only. After

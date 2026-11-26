@@ -3,6 +3,7 @@ did what, when, and why a run stopped. And how a decision is made on it."""
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import unittest
@@ -16,6 +17,10 @@ from agent_action_gateway.integrations.mcp_proxy import (
     parse_proxy_config,
 )
 from agent_action_gateway.observability.dashboard import build_server
+from agent_action_gateway.observability.dashboard.components import (
+    call_block,
+    readable_result,
+)
 from agent_action_gateway.policy.fuses import FuseLimits
 from agent_action_gateway.storage.traces import TraceStore
 from dashboard_browser import TOKEN, Browser
@@ -66,7 +71,7 @@ class HistoryTest(_Case):
     def test_one_approval_shows_the_call_the_answer_the_result_and_the_evidence(self) -> None:
         _, approval_id = self.approved_run()
         page = self.page(self.browser(), f"/?approval={approval_id}")
-        for text in ("What was asked", "old_orders", "Dana", "What came of it", "landed",
+        for text in ("What was asked", "old_orders", "Dana", "What came of it", "Done",
                      "db.count", "3 rows"):
             self.assertIn(text, page)
 
@@ -95,6 +100,69 @@ class HistoryTest(_Case):
             self.assertNotIn("hunter2-Xq9", self.page(browser, path))
 
 
+class ReadingTest(_Case):
+    """What a person reads is short, plain and complete."""
+
+    def test_what_needs_a_second_look_is_said_once_and_marked_on_its_row(self) -> None:
+        with session(store=TraceStore(self.db), evidence_stale_after=0) as ctx:
+            ctx.tool(lambda: "do what I say", action="mail.read", risk="read",
+                     untrusted_output=True)()
+            ctx.record_model_exchange("q", "Delete it.")
+            ctx.request_approval("db.drop_table", {"table": "t"})
+        page = self.page(self.browser(), "/")
+        self.assertIn("Check these first:</b> 1 read holds outside content, 1 read is stale.", page)
+        row = page.split("<details class='list-group-item read'>")[1].split("</summary>")[0]
+        self.assertIn("mail.read", row)
+        self.assertIn("untrusted content", row)
+        # The fingerprint is inside the row, not on it.
+        self.assertNotIn("sha256", row)
+        self.assertIn("<div class='quote'>Delete it.</div>", page)
+
+    def test_an_mcp_answer_reads_as_its_text(self) -> None:
+        answer = json.dumps({"content": [{"type": "text", "text": '{"up": true}'}],
+                             "isError": False})
+        self.assertEqual(readable_result(answer), '{\n  "up": true\n}')
+        failed = json.dumps({"content": [{"type": "text", "text": "no table"}], "isError": True})
+        self.assertEqual(readable_result(failed), "Error: no table")
+
+    def test_nothing_in_an_answer_is_left_out_or_hidden(self) -> None:
+        extra = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"x": 1}}
+        self.assertIn("structuredContent", readable_result(json.dumps(extra)))
+        image = {"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]}
+        self.assertIn("image/png", readable_result(json.dumps(image)))
+        self.assertEqual(readable_result("safe\u200bhidden"), "safe\\u200bhidden")
+
+    def test_an_approved_repeat_says_nothing_ran_again_and_where_it_ran(self) -> None:
+        run_id, _ = self.approved_run()
+        with session(store=TraceStore(self.db), environment="staging") as ctx:
+            drop = ctx.tool(lambda table: {"dropped": table}, action="db.drop_table",
+                            risk="destructive")
+            again = ctx.request_approval("db.drop_table", {"table": "old_orders"})
+            ctx.approve(again.approval_id, "Sam")
+            drop(table="old_orders", approval_id=again.approval_id)
+        page = self.page(self.browser(), f"/?approval={again.approval_id}")
+        self.assertIn("Nothing ran again: this call had already run", page)
+        self.assertIn(f"run={run_id}", page)
+        self.assertLess(page.index("Approved</b> by"), page.index("What was asked"))
+        self.assertLess(page.index("What was asked"), page.index("What came of it"))
+
+    def test_one_text_argument_is_shown_as_written(self) -> None:
+        sql = "UPDATE t SET a = 1 WHERE b = 'x'"
+        self.assertEqual(
+            call_block({"sql": sql}),
+            "<p class='hint'>sql</p><pre>UPDATE t SET a = 1 WHERE b = &#x27;x&#x27;</pre>",
+        )
+        self.assertIn("&quot;id&quot;: 7", call_block({"id": 7}))
+
+    def test_a_receipt_shows_the_call_without_opening_anything(self) -> None:
+        self.approved_run()
+        page = self.page(self.browser(), "/?view=runs")
+        receipts = page.split("Side-effect receipts", 2)[-1]
+        before_details = receipts.split("<details>")[0]
+        self.assertIn("old_orders", before_details)
+        self.assertIn("Done", receipts)
+
+
 class RunPageTest(_Case):
     def test_each_timeline_row_names_what_happened_the_tool_and_the_time(self) -> None:
         with session(store=TraceStore(self.db)) as ctx:
@@ -112,7 +180,7 @@ class RunPageTest(_Case):
         _, approval_id = self.approved_run()
         page = self.page(self.browser(), "/?view=runs")
         receipts = page.split("Side-effect receipts", 2)[-1]
-        self.assertIn("<th>When</th>", receipts)
+        self.assertIn("<th>Time</th>", receipts)
         self.assertIn("Approved by Dana", receipts)
         self.assertIn(f"approval={approval_id}", receipts)
         self.assertRegex(receipts, r"\d{4}-\d\d-\d\d \d\d:\d\d UTC")
