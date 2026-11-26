@@ -19,6 +19,7 @@ def test_required_documents_exist() -> None:
         "docs/evaluation.md",
         "docs/receipt-guarantees.md",
         "docs/sdk.md",
+        "docs/mcp-proxy.md",
         "docs/architecture.md",
         "docs/gateway-deployment.md",
     ):

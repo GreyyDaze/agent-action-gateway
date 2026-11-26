@@ -13,7 +13,7 @@ prompt-injected agent still acts) and **no proof** (no record of what it tried,
 what ran, and what was refused).
 
 This package puts a **checkpoint** between the agent and those tools. The agent
-decides what to do. The checkpoint decides if it runs, and records it either way.
+decides what to do. The checkpoint decides if it runs, and records that decision.
 
 ## 2. Key features
 
@@ -21,12 +21,12 @@ decides what to do. The checkpoint decides if it runs, and records it either way
 |---|---|---|
 | **Control** | A risky action runs unseen | It waits until a person approves **that exact action**. The approval works once. |
 | | The agent acts in the wrong environment | A `prod` tool is refused from a `dev` or `staging` session. |
-| | A retry repeats the action | The same action does not run twice, even after a crash. |
-| | The agent loops or runs too long | Limits on steps, time and cost stop the run. |
-| | The agent holds the real API key | With the gateway, it never sees the key. |
-| **Prove** | No record of what happened | Every checked action is recorded, with secrets hidden. A dashboard shows it, and is where a person approves, settles held actions and accepts changed tools. |
-| | A reviewer approves without seeing why | Each approval carries what the agent read before asking, taken by the gateway and frozen with SHA-256, kept apart from the agent's own words. |
-| | A new version may be less safe | A release gate tests it on your cases and fails if it got worse. |
+| | A retry repeats the action | An action that already ran, with the same arguments, is not run again, also after a crash. |
+| | The agent loops or runs too long | Limits on steps and time stop the run. A cost limit counts the cost that is reported. |
+| | The agent holds the real API key | With the gateway, the agent never receives it. |
+| **Prove** | No record of what happened | The checkpoint records its decisions, with recognised secrets hidden. A dashboard shows them, and is where a person approves, settles held actions and accepts changed tools. |
+| | A reviewer approves without seeing why | An approval carries what the agent read through the library or proxy before asking, frozen with SHA-256, apart from the agent's own words. |
+| | A new version may be less safe | A release gate compares its answers on your cases with a saved baseline and fails on a clear drop. |
 
 Smaller features (stop and ask for a missing value, risk decided per call for
 tools like `execute_sql`, tool pinning, the bypass scanner) are explained in the
@@ -36,14 +36,18 @@ tools like `execute_sql`, tool pinning, the bypass scanner) are explained in the
 ## 3. Technology stack
 
 - **Python 3.11+, standard library only.** No required dependencies in a safety tool.
-- **SQLite** by default, **PostgreSQL** optional: approvals and records survive a crash.
+- **SQLite** by default, **PostgreSQL** optional: approvals and records survive a
+  crash. The PostgreSQL tests need a database and do not run in CI.
 - **MCP** (stdio and Streamable HTTP) and **HTTP**, written without an SDK (why: section 8).
 - **pytest, ruff, mypy** in CI on Python 3.11 to 3.13.
 
 ## 4. Core concepts
 
 - **Risk class:** `read`, `write` or `destructive`. Anything undeclared is
-  destructive. Everything except `read` needs an approval.
+  destructive. Everything except `read` needs an approval. The MCP proxy also
+  treats a tool as `read` when its server marks it read-only (turn this off with
+  `"trust_hints": false`). A library tool can opt out with
+  `requires_approval=False`.
 - **Exact approval:** bound to the action and its arguments, used once, expires
   after 15 minutes.
 - **Waiting for approval vs held:** an action *waiting for approval* was blocked
@@ -55,10 +59,11 @@ tools like `execute_sql`, tool pinning, the bypass scanner) are explained in the
   copy of what the tools returned, not proof that it is true
   ([details and limits](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md#evidence-for-the-reviewer)).
 - **Effect claim:** recorded *before* the action runs, keyed on what the action
-  is. A retry finds it and gets the first result instead of acting again
-  ([details](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md)).
+  is. A retry finds it and does not act again. The proxy returns a copy of the
+  first result (up to 16 KB); the library answers `DEDUPLICATED` without it. A
+  claim does not expire ([details](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md)).
 - **Pinning:** the MCP proxy saves each tool's definition; a changed tool is
-  hidden until a person accepts it.
+  hidden until a person accepts it, and the dashboard shows what changed.
 - **Virtual key:** the gateway holds the real key; the agent gets a key that only
   works for its allowed routes.
 
@@ -66,15 +71,15 @@ tools like `execute_sql`, tool pinning, the bypass scanner) are explained in the
 
 How it works, in four steps:
 
-1. **The agent asks.** Every tool call goes to the checkpoint (the library in
-   Python, or the MCP proxy). The agent cannot reach your tools, the real keys or
-   the records any other way.
+1. **The agent asks.** A tool call goes to the checkpoint (the library in
+   Python, or the MCP proxy). This protects you when the agent has no other way to
+   your tools, the real keys or the records, which your deployment has to ensure.
 2. **The checkpoint checks.** Limits, environment, and for anything that is not
    a read, an approval from a person for that exact call.
-3. **It runs once.** The action is claimed before it runs, so a retry or crash
-   never runs it twice. With the gateway, the real key is added there and the
-   agent never sees it.
-4. **Everything is recorded.** A person sees it in the dashboard, approves calls,
+3. **It runs once.** The action is claimed before it runs, so a retry after a
+   crash does not run it again. With the gateway, the real key is added there and
+   the agent does not receive it.
+4. **Decisions are recorded.** A person sees them in the dashboard, approves calls,
    settles actions with no clear result, and accepts changed tools.
 
 ```mermaid
@@ -86,8 +91,8 @@ flowchart LR
         K["Check limits<br/>and environment"] --> AP{"Not a read:<br/>approved by<br/>a person?"}
     end
 
-    AP -->|no: blocked,<br/>approval requested| P
-    AP -->|yes| O["3. Run once<br/>(claimed first,<br/>never twice)"]
+    AP -->|no: blocked<br/>until approved| P
+    AP -->|yes| O["3. Run once<br/>(claimed first)"]
     O --> T[Your tools /<br/>MCP servers]
     O --> G["Gateway<br/>adds the real key"]
     G --> API[Real APIs]
@@ -107,7 +112,7 @@ flowchart TD
         A["Your agent<br/>(proposes an action)"]
     end
 
-    subgraph CP["Checkpoint: the only way in"]
+    subgraph CP["Checkpoint"]
         LIB["Library: session() / ctx.tool<br/>(Python functions)"]
         PX["MCP proxy<br/>(stdio, or HTTP with a token)"]
         PIN{"0. Tool definition<br/>same as pinned?"}
@@ -122,7 +127,7 @@ flowchart TD
 
     subgraph TL["Your systems"]
         T["Your tools / MCP servers"]
-        GW["Gateway<br/>virtual key in, real key out;<br/>routes, hosts, private-address check"]
+        GW["Gateway<br/>virtual key in, real key out;<br/>routes, environment, allowed hosts"]
         API["Real APIs"]
     end
 
@@ -148,10 +153,10 @@ flowchart TD
     S2 -->|yes| S3
     S3 -->|no| BLK
     S3 -->|yes| S4
-    S4 -->|no| REQ["Blocked: approval requested<br/>(agent gets an approval id)"]
+    S4 -->|no| REQ["Blocked: needs approval<br/>(the proxy creates the request;<br/>with the library, your code does)"]
     REQ --> APR
     S4 -->|yes, now used up| S5
-    S5 -->|done before| PREV["Return the first result<br/>(not run again)"]
+    S5 -->|done before| PREV["Not run again<br/>(the proxy returns the first result)"]
     S5 -->|pending: may have landed| HELD["Held: not run again"]
     S5 -->|new, or failed before| RUN
     RUN --> T
@@ -160,15 +165,14 @@ flowchart TD
     RUN --> OUT
     OUT -->|ok| OK["Mark done, return the result"]
     OUT -->|clear error| FAIL["Mark failed<br/>(safe to try again)"]
-    OUT -->|timeout or no answer| HELD
+    OUT -->|timeout, 5xx or no answer| HELD
 
     OK --> RCP
     FAIL --> RCP
     HELD --> RCP
     BLK --> TR
     REQ --> TR
-    OK --> TR
-    PREV --> TR
+    RUN -.->|decision recorded before it runs| TR
 
     APR --> D
     RCP --> D
@@ -177,7 +181,7 @@ flowchart TD
     D -->|approve| APR
     D -->|settle: landed or not| RCP
     D -->|accept| PN
-    REQ -.->|agent retries with the approval id| A
+    REQ -.->|agent retries after approval| A
 ```
 
 </details>
@@ -185,17 +189,19 @@ flowchart TD
 | Part | Use it when your agent calls | Checks | Guide |
 |---|---|---|---|
 | **Library** (`session()`) | Python functions | everything in section 6 | [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md#sessions) |
-| **MCP proxy** (`agent-gateway mcp-proxy`) | MCP tools, started as a command or reached by URL (`--http`) | everything in section 6, plus pinning | [MCP proxy](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md#mcp-proxy) |
-| **Gateway** (`agent-gateway gateway`) | HTTP APIs, key kept from the agent | routes, environment, key custody, approval (off when the route file holds keys); no limits or effect claim of its own | [gateway guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/gateway-deployment.md) |
+| **MCP proxy** (`agent-gateway mcp-proxy`) | MCP tools, started as a command or reached by URL (`--http`) | everything in section 6, plus pinning | [MCP proxy guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/mcp-proxy.md) |
+| **Gateway** (`agent-gateway gateway`) | HTTP APIs, key kept from the agent | routes, caller keys, environment, and allowed hosts (with a `credentials` block); **no approval**, limits or effect claim | [gateway guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/gateway-deployment.md) |
 
-For full checks *and* key custody, put the gateway behind the proxy
+For approval, limits, once-only *and* key custody, put the gateway behind the proxy
 ([how](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/gateway-deployment.md#behind-the-mcp-proxy)). Package layout:
 [architecture](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/architecture.md).
 
 ## 6. Execution flow
 
-Every call goes through `enforce()` in this order. Nothing reaches the tool until
-all checks pass, and every outcome is recorded.
+A library or proxy call goes through `enforce()` in the order below, after the
+required inputs are checked (in `ctx.run` for the library, on each call in the
+proxy). Nothing reaches the tool until the checks pass. Reads need no approval
+and are not claimed.
 
 ```mermaid
 flowchart TD
@@ -204,16 +210,15 @@ flowchart TD
     K --> L{"Within limits?"}
     L -->|yes| E{"Right environment?"}
     E -->|yes| P{"Not a read: exact approval?"}
-    P -->|yes| O{"Claimed before?"}
+    P -->|"read, or yes"| O{"Claimed before?<br/>(not for reads)"}
     O -->|no, or failed before| R[Run it]
-    O -->|done| D[Return the earlier result]
+    O -->|done| D[Do not run it again]
     O -->|pending| H[Held until a person settles it]
     R -->|timeout or no answer| H
     L -->|no| B[Block, with the reason]
     E -->|no| B
-    P -->|no| A[Block, and request an approval]
+    P -->|no| A[Block until approved]
     R --> REC[(Record)]
-    D --> REC
     H --> REC
     B --> REC
     A --> REC
@@ -222,9 +227,13 @@ flowchart TD
 **When something goes wrong:**
 
 - **Unknown result:** a timeout, a dropped connection, a 5xx or a crash mid-call
-  may have landed, so the action is held and never repeated silently; settle it
-  with `agent-gateway receipts`. A failure that proves nothing happened (a
-  refused connection, a 4xx) may be retried, with the same intent key
+  may have landed, so the action is held and not run again; settle it with
+  `agent-gateway receipts`. A refused connection, a 4xx or any other error may be
+  retried, with the same intent key. Errors from Python and common HTTP libraries
+  are recognised; a tool can raise `OutcomeUnknown` for the rest. A tool that an
+  MCP server reports as failed counts as failed; the gateway behind the proxy says
+  when the outcome is unknown. An MCP protocol error is held, unless its code
+  says the request was refused
   ([details](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md#which-failures-may-be-retried)).
 - **Dead MCP server:** restarted (at most 3 times a minute), tools re-checked
   against the pins. A broken config edit keeps the last good config.
@@ -241,6 +250,8 @@ The approval loop and the held path, step by step:
 | Approvals, limits | `policy/locks.py`, `policy/fuses.py` |
 | Effect claims | `audit/receipts.py`, `policy/fingerprint.py` |
 | MCP proxy, per-call risk | `integrations/mcp_proxy.py`, `guards/sql.py` |
+| Tool pinning | `storage/tool_pins.py` |
+| Dashboard | `observability/dashboard/` |
 | Gateway, key custody | `integrations/gateway.py`, `credential/` |
 | Redaction | `guards/redaction.py` |
 
@@ -279,11 +290,12 @@ More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/do
 |---|---|---|
 | Unknown means destructive | a forgotten tool must not run freely | new tools need a rule or an approval |
 | Approval used once, for exact arguments | it cannot be reused for another action | a retry after a failure needs a new approval |
-| Claim the effect before running | the only way to catch a repeat after a crash | needs a store that survives restarts |
+| Claim the effect before running | catches a repeat after a crash | needs a store that survives restarts |
 | A proxy instead of changing MCP servers | works with servers you do not control | calls that skip the proxy are not checked |
 | Keys in a separate gateway | an agent cannot leak a key it never had | one more service to run |
-| MCP written without the SDK | no dependencies, full control in a security proxy; tested against the official SDK client | we follow MCP spec changes ourselves |
-| Built-in release gate, not promptfoo or DeepEval | it reads the gateway's own records: blocked, approved and repeated actions | fewer features than those tools |
+| Approval only in the library and the proxy | one place that asks and checks | the gateway on its own forwards every allowed call |
+| MCP written without the SDK | no dependencies, full control in a security proxy; checked by hand with the official SDK client | we follow MCP spec changes ourselves |
+| Built-in release gate, not promptfoo or DeepEval | no dependency; `gate online` scores the runs the checkpoint recorded | fewer features than those tools |
 
 ## 9. Limits and future work
 
@@ -293,7 +305,21 @@ More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/do
   ([setups](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/gateway-deployment.md#choosing-a-setup)).
 - It judges what is in the call. It cannot see what your tool does inside (for
   example, a database function that deletes rows).
-- "Once" needs an idempotency key or a lookup from the provider.
+- "Once" is per action and arguments, with no expiry: to do the same thing again
+  on purpose, include something that tells the two apart. After a crash, finding
+  out what happened needs a person or a lookup from the provider.
+- Run records hold decisions, including a repeat that was not run and a gateway
+  caller refused for its key. A read's arguments and result are not recorded.
+  "Completed" means allowed; the outcome of a write is on its receipt. A tool
+  that reports a failure as ordinary text, without marking it as an error (some
+  database servers do for failed SQL), is recorded as `done`.
+- Secrets are hidden when recognised (names such as `password` or `token`, and
+  common key formats). In tool answers and model text, a secret written next to
+  its name is hidden too; in call arguments it is not, so a person sees what they
+  approve. Other text is stored as it is.
+- Limits last as long as the session. Once one is reached, every later call is
+  refused. For the proxy that means until a restart (default: 500 steps, 1 hour,
+  no cost limit).
 - Evidence on an approval is the newest 10 reads that went through, not only the
   ones about this action. Reads made with an agent's own tools are not seen. There
   is no screen recording.
@@ -316,9 +342,10 @@ More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/do
 
 ## 10. Testing
 
-- About 760 automated tests, plus lint and type checks, in CI.
-- `make proof`: 1,000 crashed retries cause **1** side effect; **0** destructive
-  actions run without a valid approval.
+- About 800 automated tests, plus lint and type checks, in CI.
+- `make proof`: 1,000 attempts at one action, every one crashed on purpose, cause
+  **1** side effect. Approval tests check that a missing, expired, used or changed
+  approval is refused.
 - Run with Claude Code in the [demo](https://github.com/GreyyDaze/agent-action-gateway/blob/main/demo/README.md): the MCP proxy, a real
   Postgres MCP server and the gateway, on test databases. Not yet run with
   Claude Desktop or Cursor. PostgreSQL tests need a test database.
@@ -344,15 +371,15 @@ Or the Docker image (amd64 and arm64): `docker pull ghcr.io/greyydaze/agent-acti
 |---|---|
 | check MCP tool calls | `agent-gateway mcp-proxy --config servers.json` |
 | run the proxy as its own service | `agent-gateway mcp-proxy --config servers.json --http` |
-| run the key-holding gateway | `agent-gateway gateway --config routes.json --db gateway.db` |
+| run the key-holding gateway (no approval step) | `agent-gateway gateway --config routes.json --db gateway.db` |
 | approve, settle held actions, accept tools, see runs | `agent-gateway dashboard` |
 | settle actions held with an unknown outcome | `agent-gateway receipts list` |
 | find calls that skip the checkpoint | `agent-gateway check --app your_agent.py` (`--format json` for CI) |
 | test a new agent version | `agent-gateway gate check --cases your-cases.json ...` ([guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/evaluation.md)) |
 | show Claude Code's tokens and cost | add [`report_usage.mjs`](https://github.com/GreyyDaze/agent-action-gateway/blob/main/integrations/claude-code/report_usage.mjs) (in the repository, not the pip package) as a `Stop` hook; set `AGENT_GATEWAY_USAGE_URL` and `AGENT_GATEWAY_PROXY_TOKEN` |
 
-Secrets come from environment variables: the upstream keys named in the route
-file, the master key (the variable named by `master_key_env` in the route file),
+Secrets come from environment variables (upstream keys can also come from
+`file:` paths): the upstream keys named in the route file, the master key (the variable named by `master_key_env` in the route file),
 `AGENT_GATEWAY_DASHBOARD_TOKEN`,
 `AGENT_GATEWAY_PROXY_TOKEN` (proxy over HTTP), and `${NAME}`
 in the proxy config. Run the gateway and the proxy where the agent cannot read
@@ -367,7 +394,8 @@ Develop: `pip install -e ".[dev]"`, then `make verify` and `make proof`.
 
 | Guide | Read it for |
 |---|---|
-| [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md) | the library, approvals, limits, stop-and-ask, the [MCP proxy](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md#mcp-proxy) (rules, per-call risk, pinning, HTTP mode) |
+| [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md) | the library, approvals, limits, stop-and-ask, records and the dashboard |
+| [MCP proxy guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/mcp-proxy.md) | connecting servers, rules, per-call risk, pinning, HTTP mode |
 | [Gateway guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/gateway-deployment.md) | holding keys, deployment setups, checking your deployment, known limitations |
 | [Receipt guarantees](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md) | exactly what "once only" means |
 | [Evaluation guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/evaluation.md) | the release gate, `gate online`, `path`, `wall` |
