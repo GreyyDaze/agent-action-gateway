@@ -155,7 +155,7 @@ def main() -> int:
     check(os.environ.get("OPS_API_KEY", "") == "", "the agent side has no ops key in its environment")
 
     # Proof.
-    page = person.get("/")
+    page = person.get("/?view=history")
     check("demo-reviewer" in page, "the dashboard shows who approved", "")
 
     failed = [w for ok, w in RESULTS if not ok]

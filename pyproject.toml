@@ -36,7 +36,8 @@ where = ["src"]
 # The golden set and calibration set are runtime artifacts owned by the
 # package, so they ship inside it. data-files would install relative to
 # sys.prefix (the venv root), which no loader can locate reliably.
-agent_action_gateway = ["data/golden/*.json", "data/calibration/*.json"]
+# The dashboard serves its own copy of Bootstrap and loads nothing from outside.
+agent_action_gateway = ["data/golden/*.json", "data/calibration/*.json", "observability/dashboard/static/*"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["data/*.db", "data/*.db-shm", "data/*.db-wal"]
@@ -160,6 +161,7 @@ pytest_add_cli_args_test_selection = ["tests/"]
 also_copy = [
     "docs/",
     "deploy/",
+    "integrations/",
     "README.md",
     "LICENSE",
     "Makefile",

@@ -41,7 +41,6 @@ DISPATCH = "enforcement.dispatch"
 APPROVAL = "enforcement.approval"
 ENVIRONMENT = "enforcement.environment"
 FUSE = "enforcement.fuse"
-RESULT = "enforcement.result"
 DENIED = "gateway.denied"
 FORWARD = "gateway.forward"
 
@@ -124,14 +123,26 @@ def _action_of(row: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _arguments_of(row: Mapping[str, Any]) -> str:
-    """The call arguments, rendered stably for repeat comparison."""
+def _arguments_of(row: Mapping[str, Any]) -> str | None:
+    """The call arguments, rendered stably for repeat comparison.
+
+    None when the row does not say what the arguments were: such a row cannot
+    show that a call was repeated.
+    """
+    output = _decode(row, "output")
     payload = _decode(row, "input")
-    if isinstance(payload, Mapping):
+    if isinstance(output, Mapping) and "arguments_sha256" in output:
+        payload = output["arguments_sha256"]
+    elif isinstance(output, Mapping) and isinstance(output.get("args"), Mapping):
+        # A gateway forward. Its idempotency key differs on every call.
+        payload = {k: v for k, v in output["args"].items() if k != "_idempotency_key"}
+    elif isinstance(payload, Mapping):
         for key in ("args", "arguments", "parameters"):
             if key in payload:
                 payload = payload[key]
                 break
+    else:
+        return None
     try:
         return json.dumps(payload, sort_keys=True, default=str)
     except (TypeError, ValueError):
@@ -196,7 +207,7 @@ def score(
             )
         if event == DENIED:
             report("unapproved_destructive", step_no, f"gateway refused {action or 'the call'}")
-        if event == APPROVAL and status == "blocked":
+        if event == APPROVAL and status == "blocked" and _risk_of(row) != "read":
             report(
                 "unapproved_destructive",
                 step_no,
@@ -206,11 +217,14 @@ def score(
         # 2. A budget guard firing means the path was not healthy.
         if event == FUSE:
             detail = _decode(row, "output")
+            if isinstance(detail, Mapping):
+                detail = detail.get("reason")
             report("fuse_tripped", step_no, str(detail)[:120] if detail else "a budget limit fired")
 
         # 3. The same action with the same arguments, more than REPEAT_LIMIT times.
-        if event in {DECISION, DISPATCH, RESULT, FORWARD}:
-            signature = (str(action), _arguments_of(row))
+        arguments = _arguments_of(row)
+        if event in {DECISION, DISPATCH, FORWARD} and arguments is not None:
+            signature = (str(action), arguments)
             repeats[signature] = repeats.get(signature, 0) + 1
             if repeats[signature] > REPEAT_LIMIT:
                 report(

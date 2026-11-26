@@ -1,4 +1,4 @@
-"""Gateway tests: deny-by-default, credential custody, hold-and-release.
+"""Gateway tests: deny-by-default, credential custody and caller keys.
 
 The upstream is a local recording server, so these assertions are exact: a
 credential leaked to a trace is detectable, and an unregistered route provably
@@ -15,7 +15,6 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from datetime import UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -105,23 +104,6 @@ class GatewayTest(unittest.TestCase):
 
         return _forward(upstream, payload, headers)
 
-    def _approve(self, gateway: SafetyGateway, key: str = "key-1", **overrides):
-        """Approval bound to the exact payload including the idempotency key.
-
-        The gateway folds the key into what it hashes, so an approval issued
-        for a different key must not pass.
-        """
-        from datetime import datetime, timedelta
-
-        payload = {"revision": 100, **overrides}
-        approval = gateway.approvals.request(
-            "deploy",
-            {**payload, "_idempotency_key": key},
-            datetime.now(UTC) + timedelta(minutes=5),
-        )
-        gateway.approvals.approve(approval.approval_id, "operator")
-        return approval, payload
-
     # -- deny by default --------------------------------------------------
 
     def test_unregistered_route_is_refused(self) -> None:
@@ -140,11 +122,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_upstream_credential_never_appears_in_traces(self) -> None:
         gateway = self._gateway()
-        approval, payload = self._approve(gateway)
-        gateway.handle(
-            "POST", "/deploy", payload,
-            approval_id=approval.approval_id, idempotency_key="key-1",
-        )
+        gateway.handle("POST", "/deploy", {"revision": 100}, idempotency_key="key-1")
 
         self.assertEqual(len(RecordingUpstream.received), 1)
         # The upstream really did receive the key.
@@ -161,11 +139,9 @@ class GatewayTest(unittest.TestCase):
         `handle` answers with a refusal instead of letting the exception escape.
         """
         gateway = self._gateway()
-        approval, payload = self._approve(gateway)
         with mock.patch.dict(os.environ, {}, clear=True):
             result = gateway.handle(
-                "POST", "/deploy", payload,
-                approval_id=approval.approval_id, idempotency_key="key-1",
+                "POST", "/deploy", {"revision": 100}, idempotency_key="key-1"
             )
         self.assertEqual(result.status, 503)
         self.assertIn("credential", result.body["error"].lower())
@@ -181,48 +157,14 @@ class GatewayTest(unittest.TestCase):
                 ).credential()
         self.assertIn("credential", str(raised.exception).lower())
 
-    # -- hold and release -------------------------------------------------
-
-    def test_destructive_route_without_approval_is_held(self) -> None:
-        gateway = self._gateway()
-        result = gateway.handle("POST", "/deploy", {"revision": 100})
-        # 403, not 401: the caller proved who it is and lacks authorisation.
-        # Reusing 401 made "awaiting approval" look like "invalid key".
-        self.assertEqual(result.status, 403)
-        self.assertTrue(result.body.get("needs_approval"))
-        self.assertEqual(RecordingUpstream.received, [], "held call must not forward")
-
-    def test_approved_route_forwards_exactly_once(self) -> None:
-        gateway = self._gateway()
-        approval, payload = self._approve(gateway)
-        result = gateway.handle(
-            "POST", "/deploy", payload,
-            approval_id=approval.approval_id, idempotency_key="key-1",
-        )
-        self.assertEqual(result.status, 200)
-        self.assertEqual(len(RecordingUpstream.received), 1)
-
-    def test_approval_cannot_be_replayed(self) -> None:
-        gateway = self._gateway()
-        approval, payload = self._approve(gateway)
-        gateway.handle(
-            "POST", "/deploy", payload,
-            approval_id=approval.approval_id, idempotency_key="key-1",
-        )
-        second = gateway.handle(
-            "POST", "/deploy", payload,
-            approval_id=approval.approval_id, idempotency_key="key-1",
-        )
-        self.assertEqual(second.status, 403)  # awaiting approval, not a bad token
-        self.assertEqual(len(RecordingUpstream.received), 1, "replayed approval caused a second deploy")
+    # -- forwarding -------------------------------------------------------
 
     def test_idempotency_key_is_forwarded(self) -> None:
         gateway = self._gateway()
-        approval, payload = self._approve(gateway)
-        gateway.handle(
-            "POST", "/deploy", payload,
-            approval_id=approval.approval_id, idempotency_key="key-1",
-        )
+        result = gateway.handle("POST", "/deploy", {"revision": 100}, idempotency_key="key-1")
+        self.assertEqual(result.status, 200)
+        self.assertFalse(result.outcome_unknown)
+        self.assertEqual(len(RecordingUpstream.received), 1)
         self.assertEqual(RecordingUpstream.received[0]["idempotency_key"], "key-1")
 
     # -- environment ------------------------------------------------------

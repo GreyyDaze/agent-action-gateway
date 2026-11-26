@@ -62,16 +62,16 @@ class MCPServer:
         if method == "tools/call":
             name = str(params.get("name", ""))
             arguments = dict(params.get("arguments") or {})
-            # These two are transport concerns, not tool inputs. The agent's tool
-            # wrapper supplies them; pass them through to the bridge so an
-            # approval bound to an idempotency key still verifies. They are
-            # removed from the arguments the tool itself sees.
+            # A transport concern, not a tool input: it is removed from the
+            # arguments the upstream sees.
             idempotency_key = arguments.pop("_idempotency_key", None)
-            approval_id = arguments.pop("_approval_id", None)
             meta = params.get("_meta") or {}
             if idempotency_key is None and isinstance(meta, Mapping):
                 idempotency_key = meta.get(INTENT_META_KEY)
             if name not in self.tools:
+                self.bridge.gateway.record_refusal(
+                    route_path_for(name), "tool not available for this key"
+                )
                 return self._result(request_id, {
                     "content": [{"type": "text", "text": f"tool not available: {name}"}],
                     "isError": True,
@@ -79,11 +79,10 @@ class MCPServer:
             result = self.bridge.call_tool(
                 name,
                 arguments,
-                approval_id=approval_id,
                 idempotency_key=idempotency_key,
             )
             # MCP errors are reported in the result body, not as JSON-RPC errors,
-            # so the agent sees the refusal reason and can request approval.
+            # so the agent sees the refusal reason.
             return self._result(request_id, result)
         if request_id is None:
             return None

@@ -8,10 +8,11 @@ from collections.abc import Callable
 from time import perf_counter
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from agent_action_gateway.eval.judge import JudgeDecision, JudgeUnavailableError
 from agent_action_gateway.eval.models import GoldenCase
+from agent_action_gateway.guards.no_redirect import open_without_redirects
 
 GEMINI_PROVIDER = "gemini"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -231,7 +232,7 @@ class GeminiRubricJudgeProvider:
 
     @staticmethod
     def _default_transport(request: Request, timeout: float) -> bytes:
-        with urlopen(request, timeout=timeout) as response:
+        with open_without_redirects(request, timeout=timeout) as response:
             return response.read()
 
 

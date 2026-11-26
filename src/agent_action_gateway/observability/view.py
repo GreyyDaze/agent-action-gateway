@@ -119,6 +119,11 @@ def build_run_view(snapshot: Mapping[str, Any], run_id: str | None) -> dict[str,
         entry["enforcement"] = _enforcement_of(steps)
         entry["steps"] = len(steps)
         entry["blocked"] = sum(1 for s in steps if s.get("status") == "blocked")
+        entry["started_at"] = next(
+            (str(s["created_at"]) for s in sorted(steps, key=lambda s: int(s.get("id", 0)))
+             if s.get("created_at")),
+            "",
+        )
 
     # Newest first: the run a person most likely came to look at.
     run_index.sort(key=lambda r: (-last_id.get(r["run_id"], 0), r["run_id"]))
@@ -131,6 +136,12 @@ def build_run_view(snapshot: Mapping[str, Any], run_id: str | None) -> dict[str,
     budget = budgets.get(selected or "")
 
     cost, tokens, model_calls = _spent(traces)
+    # Who settled a held action, from the record each settlement leaves.
+    settled = {
+        str(t["input"].get("intent_key")): {**t["input"], "at": t.get("created_at")}
+        for t in all_traces
+        if t.get("event") == "receipt.settled" and isinstance(t.get("input"), Mapping)
+    }
     gated = [g for g in gates if str(g.get("run_id")) == selected]
 
     return {
@@ -148,6 +159,7 @@ def build_run_view(snapshot: Mapping[str, Any], run_id: str | None) -> dict[str,
         ],
         "budget": budget,
         "gates": gated,
+        "settled": settled,
         "totals": {
             "runs": len(run_index),
             "steps": len(traces),

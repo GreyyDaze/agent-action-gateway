@@ -259,9 +259,15 @@ def load_route_policy(path: str) -> GatewayPolicy:
     Kept here rather than in the gateway so the file format is a CLI concern
     and the gateway stays a plain object.
     """
-    from agent_action_gateway.integrations.gateway import GatewayPolicy, Route
+    from agent_action_gateway.integrations.gateway import GatewayError, GatewayPolicy, Route
 
     document = _read_route_document(path)
+    if document.get("enforce_policy"):
+        # Refused rather than ignored: the file expects calls to be held.
+        raise ValueError(
+            "enforce_policy is no longer supported: the gateway does not ask for approval. "
+            "Remove it, and put the MCP proxy in front of the gateway for approval."
+        )
     policy = GatewayPolicy(
         session_environment=str(document.get("session_environment", "dev")),
         master_key_env=str(document.get("master_key_env", "")),
@@ -278,6 +284,11 @@ def load_route_policy(path: str) -> GatewayPolicy:
         resolver = EnvSecretResolver()
         rules: list[CredentialRule] = []
         for cred in credentials:
+            if not cred.get("header"):
+                raise ValueError(
+                    f"credential {cred.get('secret_name')!r} has no header; the gateway adds "
+                    'a key only in a header, so name one (for example "Authorization")'
+                )
             allowed = frozenset(str(h) for h in cred.get("allowed_hosts", []))
             if not allowed:
                 raise ValueError(
@@ -308,7 +319,6 @@ def load_route_policy(path: str) -> GatewayPolicy:
             rules,
             allowed_hosts=allowed_hosts,
             private_hosts=[str(h) for h in document.get("private_hosts", [])],
-            enforce_policy=bool(document.get("enforce_policy", False)),
         )
 
     for entry in document.get("routes", []):
@@ -322,18 +332,20 @@ def load_route_policy(path: str) -> GatewayPolicy:
                 "gateway serves POST only. Use a provider endpoint that accepts "
                 "a POST body."
             )
-        policy.register(
-            Route(
-                path=str(entry["path"]),
-                upstream=str(entry["upstream"]),
-                action=str(entry["action"]),
-                risk=str(entry.get("risk", "destructive")),
-                method=method,
-                secret_env=str(entry.get("secret_env", "")),
-                environment=str(entry.get("environment", "prod")),
-                host=str(entry.get("host", "")),
-            )
+        route = Route(
+            path=str(entry["path"]),
+            upstream=str(entry["upstream"]),
+            action=str(entry["action"]),
+            risk=str(entry.get("risk", "destructive")),
+            method=method,
+            secret_env=str(entry.get("secret_env", "")),
+            environment=str(entry.get("environment", "prod")),
+            host=str(entry.get("host", "")),
         )
+        try:
+            policy.register(route)
+        except GatewayError as exc:
+            raise ValueError(str(exc)) from exc
     return policy
 
 
@@ -486,7 +498,7 @@ def run_mcp_login(args: argparse.Namespace) -> int:
 
 def run_mcp_pins(args: argparse.Namespace) -> int:
     """List or accept the tool definitions the proxy is holding back."""
-    from agent_action_gateway.integrations.mcp_proxy import PinStore
+    from agent_action_gateway.storage.tool_pins import PinStore
 
     pins = PinStore(args.db)
     if args.action == "list":
@@ -534,7 +546,11 @@ def run_gateway(args: argparse.Namespace) -> int:
             )
             return EXIT_FAIL
 
-    policy = load_route_policy(args.config)
+    try:
+        policy = load_route_policy(args.config)
+    except (OSError, ValueError) as exc:
+        print(f"could not read {args.config}: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     server, handler = build_gateway_server(
         TraceStore(args.db), policy, args.host, args.port, unix_socket=args.unix_socket
     )
@@ -547,6 +563,11 @@ def run_gateway(args: argparse.Namespace) -> int:
     # buffer. The operator would see no output at all and no access token.
     print(f"access token: {getattr(handler, 'access_token', '')}", flush=True)
     print(f"registered routes: {len(policy.routes)} (anything else is refused)", flush=True)
+    print(
+        "no approval step: every allowed call is forwarded. For approval, put the "
+        "MCP proxy in front of this gateway.",
+        flush=True,
+    )
     server.serve_forever()
     return EXIT_PASS
 

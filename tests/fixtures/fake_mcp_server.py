@@ -96,6 +96,11 @@ for line in sys.stdin:
         elif name == "crash_tool":
             log({"tool": name, "args": args})
             os._exit(1)
+        elif name == "rpc_error":
+            send({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": args["code"], "message": "rpc error"}})
+        elif name == "null_error":
+            send({"jsonrpc": "2.0", "id": rid, "error": None, "result": text("ok")})
         elif name == "announce_change":
             send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             reply(rid, text("announced"))

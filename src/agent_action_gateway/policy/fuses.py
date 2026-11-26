@@ -268,6 +268,13 @@ class FuseController:
         """Return the current budget counters plus controller state."""
         return replace(self.budget.snapshot(), degraded=self.degraded)
 
+    def check_deadline(self) -> None:
+        """Trip if the time limit has passed, whatever else is left of the budget."""
+        remaining = self.budget.remaining_wall_seconds()
+        if remaining is not None and remaining <= 0:
+            self.budget.trip("wall-clock budget exhausted")
+            raise FuseTrippedError("wall-clock budget exhausted")
+
     @contextmanager
     def deadline_guard(self) -> Iterator[None]:
         """Interrupt a long-running Python call at the wall-clock deadline.

@@ -464,6 +464,7 @@ class SafetySession:
                     registry=self.registry,
                     approval_store=self.approvals if needs_approval else None,
                     approval_id=approval_id,
+                    require_approval=needs_approval,
                     # A person's decision is new information. Without this,
                     # "blocked, blocked, retried after approval" is three
                     # identical calls and the loop limit stops the approved one.
@@ -651,6 +652,9 @@ class SafetySession:
             self.fuse.budget.check()
             with self.fuse.deadline_guard():
                 output = _call_agent(agent_fn, task, tool_map)
+            # Where the agent could not be interrupted (another thread, no
+            # SIGALRM), a run that went over time is still reported as stopped.
+            self.fuse.check_deadline()
             status, error = ("completed", None)
         except FuseTrippedError as exc:
             self.store.append_trace(

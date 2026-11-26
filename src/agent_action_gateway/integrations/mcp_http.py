@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
+from agent_action_gateway.guards.no_redirect import NoRedirect
 from agent_action_gateway.integrations.mcp_proxy import (
     ConfigWatcher,
     MCPProxy,
@@ -343,13 +344,6 @@ def serve_proxy_http(
 # -- the connector ------------------------------------------------------------
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follow a redirect: it would send the token somewhere else."""
-
-    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
 def check_connect_url(url: str) -> None:
     """Refuse a URL that would send the token in clear over a network."""
     parsed = urllib.parse.urlparse(url)
@@ -375,7 +369,7 @@ class Connector:
         self._initialize: dict[str, Any] | None = None
         # No environment proxies (the token stays on this path) and no redirects.
         self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _NoRedirect()
+            urllib.request.ProxyHandler({}), NoRedirect()
         )
 
     def _post(self, message: Mapping[str, Any]) -> tuple[int, Any, str | None]:

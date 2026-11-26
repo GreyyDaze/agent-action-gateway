@@ -92,7 +92,7 @@ def freeze_read(
     if isinstance(result, bytes):
         raw = result
         try:
-            copy = redact(result.decode("utf-8"))
+            copy = redact(result.decode("utf-8"), text_secrets=True)
         except UnicodeDecodeError:
             copy = None  # binary: fingerprint only
     else:
@@ -100,7 +100,8 @@ def freeze_read(
         raw = original.encode("utf-8")
         # Redact the structure, not only the text, so a secret under a key such
         # as "password" is hidden in the copy too.
-        copy = redact(result) if isinstance(result, str) else _as_text(redact(result))
+        cleaned = redact(result, text_secrets=True)
+        copy = cleaned if isinstance(result, str) else _as_text(cleaned)
     label = f"{action} {json.dumps(redact(dict(arguments)), sort_keys=True, default=str)}"
     if len(label) > MAX_EVIDENCE_TEXT:
         label = label[: MAX_EVIDENCE_TEXT - 1] + "…"
@@ -160,7 +161,7 @@ def collect_reads(
 
 def agent_claim(completion: str, recorded_at: datetime) -> dict[str, Any]:
     """The agent's own words, kept apart from evidence: a model can be wrong."""
-    text = redact(completion)
+    text = redact(completion, text_secrets=True)
     claim: dict[str, Any] = {"recorded_at": recorded_at.isoformat()}
     if len(text) > MAX_AGENT_CLAIM:
         claim["text"] = text[:MAX_AGENT_CLAIM]
@@ -303,7 +304,9 @@ class ApprovalStore(SqliteStore):
                 (
                     approval.approval_id,
                     approval.action,
-                    json.dumps(approval.arguments, sort_keys=True, separators=(",", ":")),
+                    # Secrets are hidden at rest. The match against a later
+                    # call uses `payload_hash`, taken from the real arguments.
+                    json.dumps(redact(approval.arguments), sort_keys=True, separators=(",", ":")),
                     approval.payload_hash,
                     approval.approver,
                     approval.created_at,
@@ -392,15 +395,18 @@ class ApprovalStore(SqliteStore):
         now = datetime.now(UTC)
         return [a for a in self.pending() if now < datetime.fromisoformat(a.expires_at)]
 
-    def decided(self, limit: int = 50) -> list[Approval]:
+    def decided(self, limit: int | None = 50) -> list[Approval]:
         """Approvals a person approved or denied, newest first: who let what run."""
         self._require_available()
+        query = (
+            "SELECT * FROM approvals WHERE decision IN ('approved', 'denied') "
+            "ORDER BY decided_at DESC"
+        )
         with self.connection() as connection:
-            rows = connection.execute(
-                "SELECT * FROM approvals WHERE decision IN ('approved', 'denied') "
-                "ORDER BY decided_at DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
+            if limit is None:
+                rows = connection.execute(query).fetchall()
+            else:
+                rows = connection.execute(f"{query} LIMIT ?", (int(limit),)).fetchall()
         return [self._from_row(row) for row in rows]
 
     def is_usable(self, approval_id: str) -> bool:
@@ -518,11 +524,13 @@ def authorize(
     approval_id: str | None = None,
     current_state: Any | None = None,
     now: datetime | None = None,
+    required: bool = False,
 ) -> str:
     """Authorize an action before dispatch. Every risk except `read` needs an
-    approval, bound to the exact arguments and used once."""
+    approval, bound to the exact arguments and used once. `required` asks for
+    one for a read as well."""
     risk = registry.classify(action)
-    if risk == "read":
+    if risk == "read" and not required:
         return risk
 
     approval_store.require_available()

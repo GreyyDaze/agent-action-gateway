@@ -303,7 +303,7 @@ class DashboardAutoEvidenceTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "runtime.db"
 
-    def page(self) -> str:
+    def page(self, path: str = "/") -> str:
         import http.client
 
         server, _ = build_server(str(self.db), "127.0.0.1", 0, "t" * 32)
@@ -312,7 +312,7 @@ class DashboardAutoEvidenceTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
-        conn.request("GET", "/", headers={"Authorization": f"Bearer {'t' * 32}"})
+        conn.request("GET", path, headers={"Authorization": f"Bearer {'t' * 32}"})
         return conn.getresponse().read().decode()
 
     def test_the_approval_shows_reads_flags_and_the_claim_apart(self) -> None:
@@ -323,7 +323,7 @@ class DashboardAutoEvidenceTest(unittest.TestCase):
             ctx.record_model_exchange("q", "Restart it <now>.")
             ctx.request_approval("service.restart", {"service": "api"})
         page = self.page()
-        waiting = page[:page.index("Approval history</h1>")]
+        waiting = page
         self.assertIn("Collected by the gateway: what the agent read", waiting)
         self.assertIn("read 0 s before the request", waiting)
         self.assertIn("stale: check it again", waiting)
@@ -341,7 +341,7 @@ class DashboardAutoEvidenceTest(unittest.TestCase):
             ctx.tool(lambda: "ok", action="health", risk="read", untrusted_output=True)()
             approval = ctx.request_approval("service.restart", {"service": "api"})
             ctx.approve(approval.approval_id, "reviewer")
-        page = self.page()
+        page = self.page("/?view=history")
         history = page[page.index("Approval history</h1>"):]
         self.assertIn("1 read(s) collected, 1 stale, 1 untrusted", history)
 

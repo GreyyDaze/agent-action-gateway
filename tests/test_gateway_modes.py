@@ -1,11 +1,13 @@
-"""Gateway has two modes: custody-only (enforcement elsewhere) and legacy."""
+"""The gateway holds keys. It has no approval step of its own."""
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from agent_action_gateway.cli import load_route_policy
 from agent_action_gateway.credential.credentials import CredentialRule
 from agent_action_gateway.integrations.gateway import GatewayPolicy, Route, SafetyGateway
 from agent_action_gateway.storage.traces import TraceStore
@@ -35,36 +37,28 @@ class GatewayModeTest(unittest.TestCase):
         )
         return policy
 
-    def test_custody_mode_does_not_enforce_approval(self) -> None:
-        """In custody mode the gateway injects but does not hold for approval —
-        the wrapped tool owns policy. A key-bound destructive call forwards."""
+    def test_a_destructive_call_is_forwarded_with_the_key(self) -> None:
+        """Approval belongs to the library or the MCP proxy, not the gateway."""
         policy = self._policy()
         policy.configure_credentials(
             [CredentialRule("TOKEN", "real-secret", frozenset({"api.github.com"}), header="Authorization")],
             allowed_hosts=frozenset({"api.github.com"}),
-            enforce_policy=False,
         )
-        self.assertFalse(policy.enforcement_enabled)
         gateway = SafetyGateway(self.store, policy, transport=self._transport)
         result = gateway.handle("POST", "/deploy", {"revision": 100})
         self.assertEqual(result.status, 200)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0]["headers"]["Authorization"], "Bearer real-secret")
 
-    def test_legacy_mode_still_holds_without_approval(self) -> None:
-        """Legacy mode keeps the gateway as the sole policy door, so a
-        destructive call with no approval is refused. Nothing is forwarded."""
-        policy = self._policy()  # enforcement_enabled defaults True
-        self.assertTrue(policy.enforcement_enabled)
-        gateway = SafetyGateway(self.store, policy, transport=self._transport)
-        result = gateway.handle("POST", "/deploy", {"revision": 100})
-        self.assertEqual(result.status, 403)
-        self.assertTrue(result.body.get("needs_approval"))
-        self.assertEqual(self.sent, [])
+    def test_a_route_file_that_asks_for_approval_is_refused(self) -> None:
+        """Ignoring the setting would forward calls the operator expects held."""
+        path = Path(self._tmp.name) / "routes.json"
+        path.write_text(json.dumps({"routes": [], "enforce_policy": True}))
+        with self.assertRaisesRegex(ValueError, "does not ask for approval"):
+            load_route_policy(str(path))
 
     def test_custody_mode_retains_caller_scoping(self) -> None:
-        """Authentication/route scoping is custody, not policy: it stays even
-        when enforcement is off."""
+        """Keys and route scope protect the key, so they stay."""
         policy = self._policy()
         policy.configure_credentials(
             [CredentialRule("TOKEN", "real-secret", frozenset({"api.github.com"}))],

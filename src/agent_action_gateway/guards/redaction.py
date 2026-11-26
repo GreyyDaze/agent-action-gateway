@@ -10,10 +10,17 @@ reference the product depends on for evidence. Destroying those would make the
 trace useless for the one job it has: proving what happened. So identifiers are
 deliberately preserved, and payment data is caught by a Luhn check rather than
 by digit count.
+
+A tool or a model answers in text, where a secret has no field of its own. With
+`text_secrets=True` such text is also searched for a secret written next to its
+name: JSON, `name='value'`, `NAME=value`, a `name: value` line, and the password
+in a URL. Call arguments are not searched this way. A person approves them as
+written, and a guess about where a value ends could hide part of the command.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -39,7 +46,10 @@ _PAYMENT_KEYS = re.compile(
 # words and break the evidence the traces exist to hold.
 _NAME_KEYS = re.compile(r"^(full_?name|first_?name|last_?name|surname|given_?name)$", re.IGNORECASE)
 
-_EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+# It starts only at the beginning of a name, so long dotted text stays quick.
+_EMAIL = re.compile(
+    r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE
+)
 _BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+\b", re.IGNORECASE)
 # Credential shapes only.
 _VENDOR_TOKEN = re.compile(
@@ -65,6 +75,30 @@ REDACTED_SECRET = "[REDACTED_SECRET]"
 REDACTED_PII = "[REDACTED_PII]"
 REDACTED_PAN = "[REDACTED_PAN]"
 
+# Secrets inside text. Each pattern starts at the beginning of a name and reads
+# forward once, so long text stays quick.
+# name='value', "name": "value". A quote inside the value may be escaped or doubled.
+_QUOTED_PAIR = re.compile(
+    r"""(?<![\w.-])(?P<head>(?P<nq>["']?)(?P<name>[\w.-]+)(?P=nq)[ \t]*[:=][ \t]*(?P<q>["']))"""
+    r"""(?P<value>(?:\\.|(?P=q){2}|(?!(?P=q))[^\\\r\n])+)(?=(?P=q))"""
+)
+# NAME=value with no spaces: environment files, connection and query strings.
+# A value that starts like a parameter or a placeholder is left alone.
+_ASSIGNMENT = re.compile(
+    r"""(?<![\w.-])(?P<head>(?P<name>[\w.-]+)=)(?![\[$%?:{<])(?P<value>[^\s'"&;,)}\]]+)"""
+)
+# A line that is only `name: value`, as in YAML and HTTP headers.
+_NAMED_LINE = re.compile(
+    r"""^(?P<head>[ \t-]*(?P<name>[\w.-]+):[ \t]+(?:(?:Basic|Token|ApiKey)[ \t]+)?)"""
+    r"""(?![\[{<$])(?P<value>[^\s'"]+)(?=[ \t]*\r?$)""",
+    re.MULTILINE,
+)
+_URL_PASSWORD = re.compile(
+    r"""(?<![A-Za-z0-9+.-])(?P<head>[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#:@'"]*:)"""
+    r"""(?P<value>[^\s/?#'"]+)(?=@)"""
+)
+_NOT_VALUES = frozenset({"null", "none", "true", "false"})
+
 
 def luhn_valid(digits: str) -> bool:
     """Standard mod-10 check. Used to tell a card number from an identifier."""
@@ -89,8 +123,33 @@ def _redact_card_numbers(text: str) -> str:
     return _CARD_CANDIDATE.sub(replace, text)
 
 
-def redact(value: Any, *, _key: str | None = None) -> Any:
-    """Recursively redact secrets, PII and payment data before persistence."""
+def _hide_named(match: re.Match[str]) -> str:
+    name, value = match.group("name"), match.group("value")
+    if not _SECRET_KEYS.search(name) or value.lower() in _NOT_VALUES:
+        return match.group(0)
+    return match.group("head") + REDACTED_SECRET
+
+
+def _redact_json(text: str) -> str | None:
+    """JSON text with the field rules applied, or None when nothing was hidden."""
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+        cleaned = redact(parsed, text_secrets=True)
+        if cleaned == parsed:
+            return None
+        return json.dumps(cleaned, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return None
+
+
+def redact(value: Any, *, text_secrets: bool = False, _key: str | None = None) -> Any:
+    """Recursively redact secrets, PII and payment data before persistence.
+
+    `text_secrets=True` is for what a tool or a model said: see the module notes.
+    """
     if _key:
         if _SECRET_KEYS.search(_key):
             return REDACTED_SECRET
@@ -102,12 +161,22 @@ def redact(value: Any, *, _key: str | None = None) -> Any:
             return REDACTED_PII
 
     if isinstance(value, Mapping):
-        return {str(k): redact(v, _key=str(k)) for k, v in value.items()}
+        return {
+            str(k): redact(v, text_secrets=text_secrets, _key=str(k)) for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [redact(item) for item in value]
+        return [redact(item, text_secrets=text_secrets) for item in value]
     if isinstance(value, tuple):
-        return tuple(redact(item) for item in value)
+        return tuple(redact(item, text_secrets=text_secrets) for item in value)
     if isinstance(value, str):
+        if text_secrets:
+            cleaned = _redact_json(value)
+            if cleaned is not None:
+                return cleaned
+            # Before the email rule, which would read `password@host` as one.
+            value = _URL_PASSWORD.sub(rf"\g<head>{REDACTED_SECRET}", value)
+            for pattern in (_QUOTED_PAIR, _ASSIGNMENT, _NAMED_LINE):
+                value = pattern.sub(_hide_named, value)
         text = _EMAIL.sub("[REDACTED_EMAIL]", value)
         text = _BEARER.sub(f"Bearer {REDACTED_SECRET}", text)
         text = _redact_card_numbers(text)

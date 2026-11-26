@@ -11,6 +11,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from agent_action_gateway.guards.redaction import redact
 from agent_action_gateway.runtime.records import GateVerdict, Receipt, TraceEvent
@@ -89,6 +90,15 @@ _TRACE_COLUMNS = (
     "provider_evidence_json",
     "replay_of_trace_id",
 )
+
+
+def _stored_arguments(arguments: dict[str, Any], keep: tuple[str, ...] = ()) -> str:
+    """A receipt's arguments as stored: secrets hidden, `keep` names as given."""
+    stored = redact(dict(arguments))
+    for name in keep:
+        if name in arguments:
+            stored[name] = arguments[name]
+    return json.dumps(stored, sort_keys=True)
 
 
 class TraceStore(SqliteStore):
@@ -202,6 +212,14 @@ class TraceStore(SqliteStore):
                 "ON receipts(effect_key) WHERE effect_key IS NOT NULL",
             ] if "effect_key" not in seen_receipts else []
 
+        # v8: which approval the latest attempt used, so the record can say who
+        # let an effect run. NULL for older rows and for effects that needed none.
+        receipts = self._columns("receipts")
+        if receipts and "approval_id" not in receipts:
+            yield 8, ["ALTER TABLE receipts ADD COLUMN approval_id TEXT"]
+        else:
+            yield 8, []
+
     def append_trace(self, event: TraceEvent, *, enforcement: str | None = None) -> int:
         """Persist a trace event after deterministic redaction.
 
@@ -216,35 +234,42 @@ class TraceStore(SqliteStore):
                     flags_json, capture_class, provider_metadata_json,
                     provider_evidence_json, replay_of_trace_id, enforcement,
                     prompt_json, completion_json, tokens_in, tokens_out,
-                    cost_usd, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.run_id,
                     event.step,
                     event.event,
                     json.dumps(redact(event.input), default=str),
-                    json.dumps(redact(event.output), default=str),
+                    json.dumps(redact(event.output, text_secrets=True), default=str),
                     event.status,
                     json.dumps(list(event.flags), sort_keys=True),
                     event.capture_class,
-                    json.dumps(redact(event.provider_metadata or {}), sort_keys=True),
-                    json.dumps(redact(event.provider_evidence or {}), sort_keys=True),
+                    json.dumps(
+                        redact(event.provider_metadata or {}, text_secrets=True), sort_keys=True
+                    ),
+                    json.dumps(
+                        redact(event.provider_evidence or {}, text_secrets=True), sort_keys=True
+                    ),
                     event.replay_of_trace_id,
                     enforcement,
                     # Prompts carry whatever the user typed, so they go through
                     # the same recursive redaction as every other field rather
                     # than being trusted because they are "just text".
-                    json.dumps(redact(event.prompt), default=str)
+                    json.dumps(redact(event.prompt, text_secrets=True), default=str)
                     if event.prompt is not None
                     else None,
-                    json.dumps(redact(event.completion), default=str)
+                    json.dumps(redact(event.completion, text_secrets=True), default=str)
                     if event.completion is not None
                     else None,
                     event.tokens_in,
                     event.tokens_out,
                     event.cost_usd,
                     event.latency_ms,
+                    # Set here: the column was added later and has no default.
+                    # Same form as the database's own CURRENT_TIMESTAMP.
+                    datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
             return int(connection.execute("SELECT last_insert_rowid()").fetchone()[0])
@@ -320,12 +345,20 @@ class TraceStore(SqliteStore):
                 ),
             )
 
-    def create_receipt(self, run_id: str, step_id: str, action: str, arguments: dict[str, Any]) -> Receipt:
+    def create_receipt(
+        self,
+        run_id: str,
+        step_id: str,
+        action: str,
+        arguments: dict[str, Any],
+        *,
+        keep: tuple[str, ...] = (),
+    ) -> Receipt:
         intent_key = f"{run_id}:{step_id}"
         with self.connection() as connection:
             connection.execute(
                 "INSERT INTO receipts(run_id, step_id, intent_key, action, arguments_json, state) VALUES (?, ?, ?, ?, ?, 'unknown') ON CONFLICT(intent_key) DO NOTHING",
-                (run_id, step_id, intent_key, action, json.dumps(arguments, sort_keys=True)),
+                (run_id, step_id, intent_key, action, _stored_arguments(arguments, keep)),
             )
             row = connection.execute("SELECT * FROM receipts WHERE intent_key = ?", (intent_key,)).fetchone()
         if row is None:
@@ -341,6 +374,9 @@ class TraceStore(SqliteStore):
         step_id: str,
         action: str,
         arguments: dict[str, Any],
+        *,
+        keep: tuple[str, ...] = (),
+        approval_id: str | None = None,
     ) -> tuple[Receipt, bool]:
         """Claim an effect, or report that someone already claimed it.
 
@@ -354,34 +390,33 @@ class TraceStore(SqliteStore):
         moment produce exactly one winner -- the loser reads back the winner's
         row rather than creating a second one.
 
-        A retry of the *same step* arrives with an `intent_key` that already
-        exists. That is not a conflicting effect, it is the same caller asking
-        again, so the existing row is returned and `is_new` stays true. Which
-        constraint fired is decided by inspecting the row rather than by
-        guessing: an effect claimed by a different step is a genuine conflict
-        and must report `is_new=False`.
+        Ownership means "this call created the row". A restarted process that
+        reuses a `run_id` counts its steps from the start again, so the same
+        run and step do not show that it is the same attempt.
+
+        Secrets in `arguments` are hidden before they are stored; the names in
+        `keep` are stored as given (the target a recovery needs). `approval_id`
+        is the approval this attempt runs under, written with the claim.
         """
-        intent_key = f"{run_id}:{step_id}"
+        base = f"{run_id}:{step_id}"
+        intent_key = base
+        stored = _stored_arguments(arguments, keep)
         with self.connection() as connection:
-            connection.execute(
-                "INSERT INTO receipts(run_id, step_id, intent_key, action, arguments_json,"
-                " state, effect_key) VALUES (?, ?, ?, ?, ?, 'pending', ?)"
-                " ON CONFLICT DO NOTHING",
-                (run_id, step_id, intent_key, action, json.dumps(arguments, sort_keys=True), effect_key),
-            )
-            row = connection.execute(
-                "SELECT * FROM receipts WHERE effect_key = ?", (effect_key,)
-            ).fetchone()
-            if row is None:
+            while True:
+                inserted = connection.execute(
+                    "INSERT INTO receipts(run_id, step_id, intent_key, action, arguments_json,"
+                    " state, effect_key, approval_id) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)"
+                    " ON CONFLICT DO NOTHING",
+                    (run_id, step_id, intent_key, action, stored, effect_key, approval_id),
+                ).rowcount == 1
                 row = connection.execute(
-                    "SELECT * FROM receipts WHERE intent_key = ?", (intent_key,)
+                    "SELECT * FROM receipts WHERE effect_key = ?", (effect_key,)
                 ).fetchone()
-        if row is None:
-            raise RuntimeError(f"receipt row missing after claim: {effect_key}")
-        # The row belongs to this caller only when its step is this step. A row
-        # another step created means another worker owns this effect.
-        owned = str(row["intent_key"]) == intent_key
-        return self._receipt(row), owned
+                if row is not None:
+                    return self._receipt(row), inserted
+                # Nothing was inserted and no row holds this effect: the intent
+                # key belongs to a different effect, so this one needs its own.
+                intent_key = f"{base}:{uuid4().hex[:8]}"
 
     def mark_done(self, intent_key: str, provider_ref: str | None) -> None:
         with self.connection() as connection:
@@ -431,19 +466,20 @@ class TraceStore(SqliteStore):
                 (intent_key,),
             )
 
-    def reclaim_failed(self, intent_key: str) -> bool:
+    def reclaim_failed(self, intent_key: str, approval_id: str | None = None) -> bool:
         """Take over a failed claim for a new attempt. True for the one winner.
 
         The earlier attempt is known not to have landed, so the effect may run
         again. The row keeps its intent key, so the provider sees the same
         idempotency key on every attempt. The state check makes it atomic: of
-        several callers retrying at once, exactly one gets the claim.
+        several callers retrying at once, exactly one gets the claim. The row then
+        names the approval of the new attempt.
         """
         with self.connection() as connection:
             cursor = connection.execute(
-                "UPDATE receipts SET state='pending', updated_at=CURRENT_TIMESTAMP "
-                "WHERE intent_key=? AND state='failed'",
-                (intent_key,),
+                "UPDATE receipts SET state='pending', approval_id=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE intent_key=? AND state='failed'",
+                (approval_id, intent_key),
             )
             return cursor.rowcount > 0
 

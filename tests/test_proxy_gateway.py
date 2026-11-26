@@ -73,8 +73,6 @@ class ProxyToGatewayTest(unittest.TestCase):
                 path=path, upstream=base + path, action=path.lstrip("/"), risk=risk,
                 secret_env="AAG_TEST_UPSTREAM_KEY", environment="prod",
             ))
-        # The proxy runs the checks; the gateway only holds the key.
-        policy.enforcement_enabled = False
         gateway_store = TraceStore(Path(self._tmp.name) / "gateway.db")
         gateway_store.save_virtual_key("vk-all", "agent", ["/status", "/deploy"], expires_at=None)
         gateway_store.save_virtual_key("vk-read", "reader", ["/status"], expires_at=None)

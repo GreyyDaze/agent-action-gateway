@@ -28,6 +28,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from agent_action_gateway.guards.no_redirect import open_without_redirects
+
 PLACEHOLDER_PREFIX = "safety-placeholder-"
 
 
@@ -131,7 +133,7 @@ class HttpSecretResolver:
 
 
 def _default_transport(request: urllib.request.Request, timeout: float) -> bytes:
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with open_without_redirects(request, timeout=timeout) as response:
         return response.read()
 
 

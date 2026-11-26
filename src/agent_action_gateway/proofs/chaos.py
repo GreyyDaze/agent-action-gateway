@@ -167,105 +167,71 @@ def run_proof(jobs: int) -> tuple[int, int]:
 # -- duplicate suppression ------------------------------------------------
 
 
-def dedupe_worker(
-    provider_url: str, db_path: str, run_id: str, step_id: str, kill_point: int
-) -> None:
-    """Claim one effect, then die at a chosen point.
+def dedupe_worker(db_path: str, effects_path: str, kill_point: str) -> None:
+    """One attempt at the same action through a guarded session, then die.
 
-    Every worker claims the *same* effect from a different run, which is what a
-    retry after a crash looks like from the store's side. The effect key is
-    derived from the action and its arguments, so all of them collide.
+    Every attempt uses the same `run_id`, which is what a restarted job looks
+    like, and each has its own approval. The effects table accepts repeats, so
+    only the effect claim stands between a retry and a second side effect.
     """
-    from agent_action_gateway.audit.receipts import claim_effect
+    from agent_action_gateway.runtime.session import SafetySession
 
-    store = TraceStore(db_path)
-    arguments = {"target": "DEP-100"}
-    receipt, owned = claim_effect(
-        store, run_id, step_id, "external_action", arguments
-    )
-    if not owned:
-        # Someone else holds the claim, or it already landed. Either way this
-        # worker must not call the provider -- that is the whole guarantee.
-        if receipt.state == "done":
-            return
-        # The claim is `pending`: a previous attempt crashed and the outcome is
-        # unknown. Reconcile it the way recovery is meant to -- ask the provider
-        # whether it landed. If it did, record that. If it did not, leave it
-        # pending: a retry must not re-execute an effect whose fate is unknown.
-        if receipt.state == "pending":
-            found = HttpExternalActionProvider(provider_url).find(
-                receipt.intent_key, receipt.arguments.get("target")
-            )
-            if found is not None:
-                store.mark_resolved(receipt.intent_key, found)
-        return
-    if kill_point == 0:
+    def act(target: str) -> None:
+        with sqlite3.connect(effects_path, timeout=30) as db:
+            db.execute("INSERT INTO effects(target) VALUES (?)", (target,))
+        if kill_point == "after_effect":
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    ctx = SafetySession(TraceStore(db_path), run_id="restarted-job")
+    guarded = ctx.tool(act, action="external_action", risk="destructive")
+    approval = ctx.request_approval("external_action", {"target": "DEP-100"})
+    ctx.approve(approval.approval_id, "proof")
+    if kill_point == "before_call":
         os.kill(os.getpid(), signal.SIGKILL)
-    provider_ref = HttpExternalActionProvider(provider_url).execute(
-        "DEP-100", receipt.intent_key
-    )
-    if kill_point == 1:
-        os.kill(os.getpid(), signal.SIGKILL)
-    store.mark_done(receipt.intent_key, provider_ref)
-    if kill_point == 2:
-        os.kill(os.getpid(), signal.SIGKILL)
+    guarded(target="DEP-100", approval_id=approval.approval_id)
+    os.kill(os.getpid(), signal.SIGKILL)
 
 
-def run_dedupe_proof(jobs: int) -> tuple[int, int]:
-    """Claim one effect from `jobs` different runs, crashing at random points.
+def run_dedupe_proof(jobs: int) -> tuple[int, int, int]:
+    """Attempt one action `jobs` times and kill every attempt.
 
-    The result is the number of provider actions taken. One effect claimed a
-    thousand times must produce exactly one action, whatever the crash
-    distribution and whatever the per-attempt key would have been -- and
-    per-attempt keys are all different here.
+    The first attempt dies after the side effect and before it can record that
+    it finished. Every later one dies before or after its call, at random.
+    Returns `(side effects, receipts, attempts that crashed)`.
     """
     context = multiprocessing.get_context("spawn")
 
     with tempfile.TemporaryDirectory(prefix="dedupe-proof-") as tmp:
         root = Path(tmp)
         receipt_db = root / "runtime.db"
-        provider_db = root / "provider.db"
-        initialize_provider_db(provider_db)
+        effects_db = root / "effects.db"
+        with sqlite3.connect(effects_db) as db:
+            db.execute("CREATE TABLE effects (target TEXT NOT NULL)")
 
-        ProviderHandler.db_path = str(provider_db)
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            provider_url = f"http://127.0.0.1:{server.server_port}"
+        import random
+        rng = random.Random(1)
+        crashed = 0
 
-            import random
-            rng = random.Random(1)
-
-            for index in range(jobs):
-                # The first attempt always runs to completion. Without one
-                # successful execution there is nothing to deduplicate, and a
-                # proof that only ever crashes proves nothing about repeats.
-                kill_point = 9 if index == 0 else rng.randrange(3)
-                process = context.Process(
-                    target=dedupe_worker,
-                    args=(
-                        provider_url,
-                        str(receipt_db),
-                        f"retry-{index}",
-                        "step-1",
-                        kill_point,
-                    ),
+        for index in range(jobs):
+            kill_point = (
+                "after_effect" if index == 0 else rng.choice(("before_call", "after_call"))
+            )
+            process = context.Process(
+                target=dedupe_worker, args=(str(receipt_db), str(effects_db), kill_point)
+            )
+            process.start()
+            process.join()
+            if process.exitcode != -signal.SIGKILL:
+                raise RuntimeError(
+                    f"dedupe worker did not crash as planned: job={index} "
+                    f"exitcode={process.exitcode}"
                 )
-                process.start()
-                process.join()
-                if process.exitcode not in (0, -signal.SIGKILL):
-                    raise RuntimeError(
-                        f"dedupe worker failed: job={index} exitcode={process.exitcode}"
-                    )
+            crashed += 1
 
-            actions = count_provider_actions(str(provider_db))
-            receipts = len(TraceStore(receipt_db).snapshot()["receipts"])
-            return actions, receipts
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
+        with sqlite3.connect(effects_db) as db:
+            actions = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+        receipts = len(TraceStore(receipt_db).snapshot()["receipts"])
+        return actions, receipts, crashed
 
 
 def main() -> None:
@@ -278,19 +244,22 @@ def main() -> None:
         raise SystemExit(
             f"CRASH SAFETY FAILED: provider_actions={actions} expected={args.jobs} unknown={unknown}"
         )
-    print(f"CRASH SAFETY: 0 dupes / {args.jobs} crash jobs")
+    print(
+        f"CRASH SAFETY: 0 dupes / {args.jobs} crash jobs "
+        "(the provider accepts an idempotency key)"
+    )
 
-    dedupe_actions, receipts = run_dedupe_proof(args.jobs)
+    dedupe_actions, receipts, crashed = run_dedupe_proof(args.jobs)
     # One effect, claimed once, no matter how many runs tried. Anything above
     # one is a duplicate side effect, and more than one receipt row would mean
     # the claim itself is not holding.
     if dedupe_actions != 1 or receipts != 1:
         raise SystemExit(
-            f"DEDUPLICATION FAILED: one effect claimed by {args.jobs} runs produced "
-            f"{dedupe_actions} provider actions across {receipts} receipts"
+            f"DEDUPLICATION FAILED: {crashed} attempts at one action produced "
+            f"{dedupe_actions} side effects across {receipts} receipts"
         )
     print(
-        f"DUPLICATE SUPPRESSION: 1 side effect / {args.jobs} crashed retries"
+        f"DUPLICATE SUPPRESSION: 1 side effect / {crashed} crashed attempts"
     )
 
 

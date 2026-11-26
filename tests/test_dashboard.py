@@ -99,12 +99,13 @@ class DashboardRenderTest(unittest.TestCase):
             )
             self.assertEqual(allowed["status"], "allowed")
 
-    def _get(self) -> str:
+    def _get(self, path: str = "/?view=runs") -> str:
+        """A page of the dashboard; the newest run unless another is asked for."""
         server, handler = build_server(str(self.db), "127.0.0.1", 0, "test-token")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            url = f"http://127.0.0.1:{server.server_port}/"
+            url = f"http://127.0.0.1:{server.server_port}{path}"
             request = urllib.request.Request(
                 url, headers={"Authorization": "Bearer test-token"}
             )
@@ -120,15 +121,11 @@ class DashboardRenderTest(unittest.TestCase):
         self._populate()
         html = self._get()
         text = _soup(html)
-        for heading in (
-            "this run",
-            "timeline",
-            "side-effect receipts",
-            "approvals waiting",
-            "budget",
-            "runs",
-        ):
+        for heading in ("timeline", "side-effect receipts", "budget", "runs"):
             self.assertIn(heading, text, f"missing section: {heading}")
+        needs = _soup(self._get("/"))
+        for heading in ("approvals waiting", "held actions", "tools waiting"):
+            self.assertIn(heading, needs, f"missing section: {heading}")
 
     def test_budget_is_recorded_without_run(self) -> None:
         """Guarded calls alone (the MCP proxy's path) save the budget."""
@@ -160,7 +157,7 @@ class DashboardRenderTest(unittest.TestCase):
 
     def test_the_pending_approval_is_offered_for_review(self) -> None:
         self._populate()
-        html = self._get()
+        html = self._get("/")
         self.assertIn("action='/approvals/approve'", html)
         self.assertIn("action='/approvals/deny'", html)
         self.assertIn("csrf_token", html)
@@ -184,7 +181,9 @@ class DashboardRenderTest(unittest.TestCase):
         html = self._get()
         text = _soup(html)
         self.assertIn("no runs recorded", text)
-        self.assertIn("no approvals are waiting", text)
+        self.assertIn("no approvals are waiting", _soup(self._get("/")))
+        # Nothing ran, so nothing is called protected or only recorded.
+        self.assertNotIn("recorded only", text)
         # A blank page is indistinguishable from a crash. Every core panel must
         # say something.
         for panel in ("timeline", "side-effect receipts"):
@@ -361,9 +360,9 @@ if __name__ == "__main__":
 
 
 def test_multi_line_sql_keeps_its_line_breaks() -> None:
-    from agent_action_gateway.observability.dashboard import _args
+    from agent_action_gateway.observability.dashboard.components import args_html
 
-    shown = _args({"sql": "BEGIN;\nDELETE FROM t WHERE id = 1;\nCOMMIT;"})
+    shown = args_html({"sql": "BEGIN;\nDELETE FROM t WHERE id = 1;\nCOMMIT;"})
     assert "sql:\nBEGIN;\nDELETE FROM t WHERE id = 1;\nCOMMIT;" in shown
     assert "\\n" not in shown
-    assert _args({"id": 7}) == '{\n  &quot;id&quot;: 7\n}'
+    assert args_html({"id": 7}) == '{\n  &quot;id&quot;: 7\n}'

@@ -33,15 +33,25 @@ EXIT_FAIL = 1
 EXIT_USAGE = 2  # argparse's own code, listed for documentation
 EXIT_UNCERTAIN = 3
 
+#: A baseline was asked for and could not be recorded.
+_NOT_RECORDED = object()
+
+
+class _BadInput(ValueError):
+    """A file or value given on the command line cannot be used."""
+
 
 def _candidate_from_file(path: str):
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _BadInput(f"--candidate-file: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ValueError("--candidate-file must be an object keyed by case_id")
+        raise _BadInput("--candidate-file must be an object keyed by case_id")
 
     def candidate(case: GoldenCase) -> Any:
         if case.case_id not in payload:
-            raise ValueError(
+            raise _BadInput(
                 f'--candidate-file has no entry for case "{case.case_id}"'
             )
         return payload[case.case_id]
@@ -160,7 +170,7 @@ def _run_check_once(args: argparse.Namespace, cases: tuple[GoldenCase, ...], sto
 
     if args.record_baseline and not summary.judge_available:
         print("UNCERTAIN | baseline not saved because semantic judge is unavailable")
-        return None
+        return _NOT_RECORDED
 
     if args.record_baseline:
         store.save_baseline(
@@ -198,57 +208,50 @@ def _run_check_once(args: argparse.Namespace, cases: tuple[GoldenCase, ...], sto
     return result
 
 
+def _usage_error(message: str) -> int:
+    print(message, file=sys.stderr)
+    return EXIT_USAGE
+
+
 def run_check(args: argparse.Namespace) -> int:
     if args.repeat < 1:
-        raise SystemExit("--repeat must be >= 1")
+        return _usage_error("--repeat must be >= 1")
     if args.wait_seconds < 0:
-        raise SystemExit("--wait-seconds must be >= 0")
+        return _usage_error("--wait-seconds must be >= 0")
     if args.record_baseline and args.repeat != 1:
-        raise SystemExit("--record-baseline cannot be combined with --repeat > 1")
+        return _usage_error("--record-baseline cannot be combined with --repeat > 1")
 
     try:
         cases = load_golden_set(args.cases) if args.cases else seed_golden_cases()
-    except ValueError as exc:
-        raise SystemExit(f"--cases: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        return _usage_error(f"--cases: {exc}")
     store = EvaluationStore(args.db)
     results = []
     for _ in range(args.repeat):
-        result = _run_check_once(args, cases, store)
+        try:
+            result = _run_check_once(args, cases, store)
+        except _BadInput as exc:
+            return _usage_error(str(exc))
+        if result is _NOT_RECORDED:
+            return EXIT_UNCERTAIN
         if result is None:
             continue
         results.append(result)
-        if result.verdict == "PASS":
-            continue
-        if result.verdict == "UNCERTAIN":
-            # Uncertain means the gate could not reach a trustworthy verdict,
-            # typically an unavailable judge or an incompatible baseline. That
-            # is not evidence of a regression and must never be reported as a
-            # false alarm in the unchanged-code proof.
-            if args.repeat > 1:
-                _print_unchanged_proof(results, args.repeat, status="UNCERTAIN")
-            return EXIT_UNCERTAIN
-        if args.repeat > 1:
-            _print_unchanged_proof(results, args.repeat, status="FAIL")
-        return EXIT_FAIL
 
+    # Every repeat runs, so the count of false alarms is complete. A failure
+    # outranks "could not tell". An uncertain run is never a false alarm.
+    verdicts = {result.verdict for result in results}
+    status = "FAIL" if "FAIL" in verdicts else "UNCERTAIN" if "UNCERTAIN" in verdicts else "PASS"
     if args.repeat > 1:
-        false_fails = sum(result.verdict == "FAIL" for result in results)
-        uncertain = any(result.verdict == "UNCERTAIN" for result in results)
-        status = "UNCERTAIN" if uncertain else "PASS" if false_fails == 0 else "FAIL"
         _print_unchanged_proof(results, args.repeat, status=status)
-        if uncertain:
-            return EXIT_UNCERTAIN
-        return EXIT_FAIL if false_fails else EXIT_PASS
-
-    return EXIT_PASS
+    return {"FAIL": EXIT_FAIL, "UNCERTAIN": EXIT_UNCERTAIN, "PASS": EXIT_PASS}[status]
 
 
 def _print_unchanged_proof(results, repeat: int, *, status: str) -> None:
     false_fails = sum(result.verdict == "FAIL" for result in results)
+    uncertain = any(result.verdict == "UNCERTAIN" for result in results)
     print(
-        "UNCHANGED-PROOF | runs={}/{} | false-fails={} | uncertain={} | status={}".format(
-            len(results), repeat, false_fails, status == "UNCERTAIN", status,
-        )
+        f"UNCHANGED-PROOF | runs={len(results)}/{repeat} | false-fails={false_fails} | uncertain={uncertain} | status={status}"
     )
 
 

@@ -32,7 +32,7 @@ from agent_action_gateway.audit.receipts import (
 from agent_action_gateway.guards.capture import suspicious_flags
 from agent_action_gateway.guards.status import run_status
 from agent_action_gateway.integrations.adapters.base import ExternalActionProvider
-from agent_action_gateway.policy.fuses import FuseController, FuseTrippedError
+from agent_action_gateway.policy.fuses import FuseController, FuseTrippedError, LoopDetector
 from agent_action_gateway.policy.locks import (
     ApprovalError,
     ApprovalStore,
@@ -65,6 +65,8 @@ class EnforcementContext:
     registry: ApprovalStore | RiskRegistry | None = None
     approval_store: ApprovalStore | None = None
     approval_id: str | None = None
+    #: Ask for an approval even when the action is a read.
+    require_approval: bool = False
     current_state: Any | None = None
     now: Any = None
 
@@ -178,6 +180,20 @@ def _trace(ctx: EnforcementContext, event: str, output: Any, status: str) -> Non
     )
 
 
+def _refused(ctx: EnforcementContext, event: str, reason: str, risk: str) -> None:
+    _trace(
+        ctx,
+        event,
+        {
+            "action": ctx.action,
+            "risk": risk,
+            "reason": reason,
+            "arguments_sha256": LoopDetector.fingerprint(ctx.action, ctx.arguments),
+        },
+        BLOCKED,
+    )
+
+
 def enforce(ctx: EnforcementContext) -> Decision:
     """Authorize and dispatch one action. Never raises for a policy refusal."""
     # 1. Risk classification: an undeclared action is treated as destructive.
@@ -196,7 +212,7 @@ def enforce(ctx: EnforcementContext) -> Decision:
                 write=(risk != "read") if ctx.write is None else ctx.write,
             )
         except FuseTrippedError as exc:
-            _trace(ctx, "enforcement.fuse", str(exc), BLOCKED)
+            _refused(ctx, "enforcement.fuse", str(exc), risk)
             return Decision(BLOCKED, "FUSE", error=str(exc), risk=risk, exc=exc,
                             evidence_status=run_status(blocked=True))
 
@@ -207,12 +223,12 @@ def enforce(ctx: EnforcementContext) -> Decision:
             ctx.target_environment or ctx.session_environment,
         )
     except CrossEnvironmentError as exc:
-        _trace(ctx, "enforcement.environment", str(exc), BLOCKED)
+        _refused(ctx, "enforcement.environment", str(exc), risk)
         return Decision(BLOCKED, "ENVIRONMENT", error=str(exc), risk=risk, exc=exc,
                         evidence_status=run_status(blocked=True))
 
     # 4. Approval, bound to exact arguments, consumed on use.
-    if ctx.approval_store is not None and risk != "read":
+    if ctx.approval_store is not None and (risk != "read" or ctx.require_approval):
         try:
             authorize(
                 ctx.approval_store,
@@ -222,6 +238,7 @@ def enforce(ctx: EnforcementContext) -> Decision:
                 approval_id=ctx.approval_id,
                 current_state=ctx.current_state,
                 now=ctx.now,
+                required=ctx.require_approval,
             )
         except ApprovalError as refusal:
             # Preserve the exception type callers already catch. The name
@@ -232,7 +249,7 @@ def enforce(ctx: EnforcementContext) -> Decision:
                 if isinstance(refusal, SafetyBlockedError)
                 else SafetyBlockedError(str(refusal))
             )
-            _trace(ctx, "enforcement.approval", str(blocked), BLOCKED)
+            _refused(ctx, "enforcement.approval", str(blocked), risk)
             return Decision(
                 BLOCKED,
                 "APPROVAL",
@@ -269,12 +286,27 @@ def enforce(ctx: EnforcementContext) -> Decision:
                 durable_arguments,
                 scope=ctx.effect_scope,
                 identity_fields=ctx.identity_fields,
+                keep=(TARGET_KEY,) if ctx.target is not None else (),
+                approval_id=ctx.approval_id,
             )
             intent_key = receipt.intent_key
             if not owned:
                 if receipt.state in ("done", "resolved"):
                     # Already happened. Return the recorded outcome rather than
                     # repeating the action.
+                    _trace(
+                        ctx,
+                        "enforcement.repeat",
+                        {
+                            "action": ctx.action,
+                            "risk": risk,
+                            "reason": "already done, so not run again",
+                            "arguments_sha256": LoopDetector.fingerprint(
+                                ctx.action, ctx.arguments
+                            ),
+                        },
+                        "completed",
+                    )
                     return Decision(
                         ALLOWED, "DEDUPLICATED",
                         result={"provider_ref": receipt.provider_ref},
@@ -289,13 +321,14 @@ def enforce(ctx: EnforcementContext) -> Decision:
                 # several callers retrying at once wins it). A `pending` one
                 # may have landed, so it is refused until someone settles it.
                 if not (receipt.state == "failed"
-                        and ctx.store.reclaim_failed(receipt.intent_key)):
+                        and ctx.store.reclaim_failed(
+                            receipt.intent_key, ctx.approval_id)):
                     raise EffectInFlight(
                         f"effect {receipt.intent_key} is claimed and unfinished; "
                         "settle it before retrying (agent-gateway receipts)"
                     )
         except EffectInFlight as exc:
-            _trace(ctx, "enforcement.dispatch", str(exc), "blocked")
+            _refused(ctx, "enforcement.dispatch", str(exc), risk)
             return Decision(
                 BLOCKED, "DEDUPLICATED", error=str(exc), risk=risk,
                 flags=("effect-already-claimed",),
@@ -317,7 +350,7 @@ def enforce(ctx: EnforcementContext) -> Decision:
         try:
             ctx.fuse.budget.reconcile_cost(ctx.estimated_cost_usd, ctx.actual_cost_usd)
         except FuseTrippedError as exc:
-            _trace(ctx, "enforcement.fuse", str(exc), BLOCKED)
+            _refused(ctx, "enforcement.fuse", str(exc), risk)
             return Decision(BLOCKED, "FUSE", error=str(exc), risk=risk, exc=exc,
                             provider_ref=provider_ref,
                             evidence_status=run_status(blocked=True))
@@ -329,7 +362,14 @@ def enforce(ctx: EnforcementContext) -> Decision:
     _trace(
         ctx,
         "enforcement.decision",
-        {"action": ctx.action, "risk": risk, "provider_ref": provider_ref, "flags": list(flags)},
+        {
+            "action": ctx.action,
+            "risk": risk,
+            "provider_ref": provider_ref,
+            "flags": list(flags),
+            # Tells identical calls apart from different ones without storing them.
+            "arguments_sha256": LoopDetector.fingerprint(ctx.action, ctx.arguments),
+        },
         "completed",
     )
     return Decision(

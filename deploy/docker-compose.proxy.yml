@@ -76,8 +76,8 @@ services:
       AGENT_GATEWAY_MASTER_KEY: ${AGENT_GATEWAY_MASTER_KEY:?set AGENT_GATEWAY_MASTER_KEY before starting}
       AGENT_GATEWAY: "1"
     volumes:
-      # A `credentials` block: the gateway holds the key and does not ask for
-      # its own approval, because the proxy already did.
+      # A `credentials` block: the gateway holds the key and checks the host.
+      # It has no approval step; the proxy asks for approval.
       - ./routes.credentials.example.json:/etc/agent-action-gateway/routes.json:ro
       - ./secrets:/run/secrets:ro
       - gateway-state:/var/lib/agent-action-gateway

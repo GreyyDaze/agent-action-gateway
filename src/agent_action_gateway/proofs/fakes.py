@@ -4,6 +4,9 @@
 class MockEffectProvider:
     """Failure-injection test double. It is not the production external-action path."""
 
+    #: Its lookup is exact.
+    safe_to_resend = True
+
     def __init__(self, *, dedupe: bool) -> None:
         self.dedupe = dedupe
         self.rollbacks: list[dict[str, str]] = []

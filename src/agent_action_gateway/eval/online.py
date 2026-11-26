@@ -58,6 +58,8 @@ class OnlineReport:
     assessments: list[RunAssessment] = field(default_factory=list)
     below_baseline: list[str] = field(default_factory=list)
     disagreements: list[str] = field(default_factory=list)
+    #: Things to keep in mind when reading the report. They block nothing.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def degraded(self) -> list[RunAssessment]:
@@ -70,6 +72,7 @@ class OnlineReport:
             "degraded": len(self.degraded),
             "below_baseline": self.below_baseline,
             "disagreements": self.disagreements,
+            "notes": self.notes,
             "runs": [a.as_dict() for a in self.assessments],
         }
 
@@ -130,11 +133,15 @@ def assess(
                 completed=not held,
             )
         )
-        # A human held it, the scorer found nothing wrong with it: the judge is
-        # the thing under suspicion, not the run.
-        if held and result.clean or not held and result.penalty > 0 and run_id in human_marks:
+        # Either the person held a run the scorer found nothing wrong with, or,
+        # where the person marked runs at all, the scorer faults one they did not.
+        if held and result.clean or human_marks and not held and result.penalty > 0:
             report.disagreements.append(run_id)
 
+    if population < MIN_MEANINGFUL_RUNS:
+        report.notes.append(
+            f"only {population} run(s) recorded: too few to say how runs behave in general"
+        )
     if population >= MIN_MEANINGFUL_RUNS and report.sampled < 2:
         report.below_baseline.append(
             f"sampled {report.sampled} of {population} runs; too few to draw a conclusion"
@@ -160,9 +167,9 @@ def render(report: OnlineReport, *, promote: bool) -> str:
         lines.append("judge/human disagreements (worth a person's time):")
         lines.extend(f"  {run_id}" for run_id in report.disagreements)
 
-    if report.below_baseline:
+    if report.below_baseline or report.notes:
         lines.append("")
-        lines.extend(report.below_baseline)
+        lines.extend([*report.below_baseline, *report.notes])
 
     lines.append("")
     if promote:

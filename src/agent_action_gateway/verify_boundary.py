@@ -38,8 +38,8 @@ class Undetermined(Exception):
     """A check could not run here. Never reported as a pass."""
 
 
-def _post(url: str, token: str | None, payload: dict | None = None) -> tuple[int, str]:
-    body = json.dumps(payload or {}).encode()
+def _post(url: str, token: str | None, payload: object = None) -> tuple[int, str]:
+    body = json.dumps({} if payload is None else payload).encode()
     request = urllib.request.Request(url, data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     if token is not None:
@@ -104,27 +104,18 @@ def check_gateway_requires_a_key(gateway: str) -> tuple[bool, str]:
 def check_gateway_accepts_a_key(gateway: str, key: str) -> tuple[bool, str]:
     """A correctly scoped key must get past authentication.
 
-    What happens next depends on policy, not on authentication: a held-until-
-    approval or environment refusal is the expected answer and still proves the
-    key was accepted. So the body is inspected rather than the status alone --
-    a status code that means both "not authenticated" and "awaiting approval"
-    is exactly the ambiguity this check must not depend on.
+    The body sent is a list, which the gateway refuses (400) only after it has
+    accepted the key and the route, and never forwards. So this check causes no
+    action upstream.
     """
     try:
-        status, body = _post(f"{gateway}/deploy", key, {"ref": "main"})
+        status, body = _post(f"{gateway}/deploy", key, [])
     except Undetermined as exc:
         raise Undetermined(f"cannot reach the gateway to test it: {exc}") from exc
 
-    try:
-        parsed = json.loads(body)
-    except (ValueError, TypeError):
-        parsed = {}
-    accepted = bool(parsed.get("needs_approval")) or status not in (401, 403)
-    if not accepted:
-        return False, f"gateway rejected the virtual key ({status}): {body[:120]}"
-    if parsed.get("needs_approval"):
-        return True, "key accepted, request held pending approval"
-    return True, f"key accepted, gateway answered {status}"
+    if status == 400:
+        return True, "key accepted for the route; nothing was forwarded"
+    return False, f"gateway did not accept the virtual key ({status}): {body[:120]}"
 
 
 def check_secret_unreadable(path: str) -> tuple[bool, str]:

@@ -7,8 +7,10 @@ That ordering is the whole security property. The agent never receives an
 upstream credential, so bypassing the gateway does not merely violate policy,
 it has nothing to bypass with — when the gateway runs as its own service/container.
 
-Deny-by-default matches how action risk is handled: a route nobody
-registered is refused, never forwarded.
+A route nobody registered is refused, never forwarded.
+
+The gateway holds keys. It does not ask a person to approve anything: put the
+MCP proxy in front of it for approval, limits and once-only.
 """
 
 from __future__ import annotations
@@ -27,9 +29,11 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from agent_action_gateway.audit.receipts import outcome_is_unknown
 from agent_action_gateway.credential.credentials import (
     CredentialRule,
     PlaceholderVault,
+    _normalise_host,
 )
 from agent_action_gateway.credential.egress import (
     EgressDenied,
@@ -38,15 +42,9 @@ from agent_action_gateway.credential.egress import (
     forbidden_ip,
     resolve_addresses,
 )
-from agent_action_gateway.engine.enforcement import Decision, EnforcementContext
-from agent_action_gateway.guards.redaction import redact
-from agent_action_gateway.policy.fuses import FuseBudget, FuseController, FuseLimits
-from agent_action_gateway.policy.locks import (
-    ApprovalError,
-    ApprovalStore,
-    RiskRegistry,
-    SafetyBlockedError,
-)
+from agent_action_gateway.guards.no_redirect import NoRedirect
+from agent_action_gateway.guards.redaction import REDACTED_SECRET, redact
+from agent_action_gateway.policy.locks import RiskRegistry
 from agent_action_gateway.policy.stop_rules import enforce_environment
 from agent_action_gateway.runtime.records import TraceEvent
 from agent_action_gateway.storage.traces import TraceStore
@@ -68,8 +66,8 @@ class Route:
     #: Name of the environment variable holding the upstream credential.
     secret_env: str = ""
     environment: str = "prod"
-    #: Destination host this route may reach. Empty means derive it from
-    #: `upstream`, so existing route tables keep working unchanged.
+    #: Optional. When set it must name the upstream's own host: the host that is
+    #: checked is always the one the request (and the key) goes to.
     host: str = ""
 
     def destination_host(self) -> str:
@@ -130,19 +128,21 @@ class GatewayPolicy:
     #: Destinations the workload may reach. Empty + a vault means "derive from routes".
     allowed_hosts: frozenset[str] = field(default_factory=frozenset)
     egress: EgressPolicy | None = None
-    #: Whether the gateway runs its own risk and approval checks.
-    #:
-    #: ``True`` is the legacy mode kept for callers that route actions through
-    #: the gateway as their only door — it still checks risk and approval so
-    #: those deployments do not silently become unguarded. Credential-custody
-    #: mode sets this ``False``: enforcement belongs to the wrapped tool, and
-    #: the gateway only injects credentials. Do not switch a deployment off
-    #: until the adoption check (``agent-gateway check --app``) is green.
-    enforcement_enabled: bool = True
-
     def register(self, route: Route) -> None:
         if route.path == MCP_PATH:
             raise GatewayError(f"{MCP_PATH} is the gateway's MCP endpoint; choose another path")
+        if route.risk not in RiskRegistry.VALID:
+            raise GatewayError(
+                f"route {route.path!r}: risk must be read, write or destructive, "
+                f"not {route.risk!r}"
+            )
+        if route.host:
+            actual = urllib.parse.urlparse(route.upstream).hostname or ""
+            if _normalise_host(route.host).strip("[]") != _normalise_host(actual):
+                raise GatewayError(
+                    f"route {route.path!r}: 'host' is {route.host!r} but the upstream's host "
+                    f"is {actual!r}; remove 'host' or make them match"
+                )
         self.routes[route.path] = route
 
     def resolve(self, path: str) -> Route | None:
@@ -157,7 +157,6 @@ class GatewayPolicy:
         dns: Any = None,
         private_hosts: Iterable[str] = (),
         inject_headers: bool = True,
-        enforce_policy: bool = False,
     ) -> None:
         """Enable placeholder-based credential custody on this policy.
 
@@ -168,10 +167,6 @@ class GatewayPolicy:
         ``inject_headers=True`` (the default): the gateway adds the real
         credential to the named header. ``False``: the agent placed the
         placeholder itself, and the gateway swaps it in place.
-
-        ``enforce_policy`` defaults to ``False``: credential custody is not a
-        policy path. Set it ``True`` only for a legacy deployment whose tools
-        are not wrapped, until ``agent-gateway check --app`` confirms adoption.
         """
         resolved = [
             CredentialRule(
@@ -196,7 +191,6 @@ class GatewayPolicy:
             inject_headers=inject_headers,
             private_hosts=private_hosts,
         )
-        self.enforcement_enabled = enforce_policy
 
     def agent_environment(self) -> dict[str, str]:
         """The placeholder-filled environment to hand an adopting agent."""
@@ -221,13 +215,20 @@ class GatewayResult:
     status: int
     body: Mapping[str, Any]
     headers: dict[str, str] = field(default_factory=dict)
+    #: The request reached the upstream, or may have, and no clear result came
+    #: back: a 5xx, a redirect, a timeout or a dropped connection.
+    outcome_unknown: bool = False
+
+
+class _NotSent(dict):
+    """The gateway's own reply for a request that never reached the upstream."""
 
 
 class SafetyGateway:
-    """Checks HTTP traffic before it leaves: routes, keys, environment, approval.
+    """Checks HTTP traffic before it leaves: routes, keys, hosts, environment.
 
-    It does not call `engine.enforce`: there are no limits or once-only
-    receipts here (it passes the caller's `Idempotency-Key` upstream instead).
+    It does not call `engine.enforce`: there is no approval, limit or once-only
+    receipt here (it passes the caller's `Idempotency-Key` upstream instead).
     For those, put the MCP proxy in front of it.
     """
 
@@ -237,17 +238,11 @@ class SafetyGateway:
         policy: GatewayPolicy,
         *,
         run_id: str | None = None,
-        limits: FuseLimits | None = None,
         transport: Any = None,
     ) -> None:
         self.store = store
         self.policy = policy
         self.run_id = run_id or secrets.token_hex(8)
-        self.registry = RiskRegistry()
-        self.approvals = ApprovalStore(store)
-        self.fuse = FuseController(FuseBudget(limits or FuseLimits(max_steps=500)))
-        for route in policy.routes.values():
-            self.registry.register(route.action, route.risk)
         # Load virtual keys from persistent store
         self._load_virtual_keys()
         self._transport = transport or self._guarded_forward
@@ -309,7 +304,6 @@ class SafetyGateway:
         path: str,
         payload: Mapping[str, Any],
         *,
-        approval_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> GatewayResult:
         route = self.policy.resolve(path)
@@ -326,36 +320,6 @@ class SafetyGateway:
 
         self._step += 1
         key = idempotency_key or f"{self.run_id}:{self._step}"
-        # The idempotency key is part of the arguments the approval is bound to,
-        # so a retry with a different key is a different action and cannot reuse
-        # an approval.
-        arguments = {**payload, "_idempotency_key": key}
-
-        decision: Decision | None = None
-        if self.policy.enforcement_enabled:
-            # Legacy mode only: the gateway is the caller's sole door, so it
-            # still owns policy. In credential-custody mode this is skipped —
-            # the wrapped tool enforces, and the gateway only injects.
-            try:
-                decision = self._authorize(route, arguments, key, approval_id)
-            except ApprovalError as exc:
-                # 403, not 401. The caller has already proved who it is; what it
-                # lacks is authorisation. Reusing 401 made "you need approval"
-                # indistinguishable from "your key is invalid", and a real client
-                # cannot tell whether to request an approval or re-authenticate.
-                #
-                # Traced before returning, so an action held here leaves a record.
-                self._trace(
-                    "gateway.held",
-                    {
-                        "path": route.path,
-                        "action": route.action,
-                        "reason": str(exc),
-                        "args": redact(arguments),
-                    },
-                )
-                return GatewayResult(403, {"error": str(exc), "needs_approval": True})
-
         try:
             credential = route.credential()
         except GatewayError as exc:
@@ -398,13 +362,29 @@ class SafetyGateway:
             headers.setdefault("Idempotency-Key", key)
             headers.setdefault("Content-Type", "application/json")
 
+        arguments = {**payload, "_idempotency_key": key}
         self._trace(
             "gateway.forward",
             {"path": path, "action": route.action, "args": redact(arguments)},
-            decision,
         )
+        keys = _keys_sent(headers)
         status, body = self._transport(route.upstream, payload, headers)
-        return GatewayResult(status, body)
+        if 300 <= status < 400:
+            body = {
+                "error": "the upstream answered with a redirect, which the gateway does not "
+                "follow; the action may or may not have happened",
+                "upstream_status": status,
+            }
+            return GatewayResult(status, body, outcome_unknown=True)
+        unknown = status >= 500 and not isinstance(body, _NotSent)
+        # An upstream may repeat what it was sent. The caller never gets the key.
+        return GatewayResult(status, _hide(body, keys), outcome_unknown=unknown)
+
+    def record_refusal(self, path: str, reason: str, caller: str | None = None) -> None:
+        """Record a caller refused for its key. The key itself is never stored."""
+        self._trace(
+            "gateway.denied", {"path": path[:200], "reason": reason, "caller": caller}
+        )
 
     def _guarded_forward(
         self, upstream: str, payload: Mapping[str, Any], headers: Mapping[str, str]
@@ -418,41 +398,31 @@ class SafetyGateway:
             upstream, payload, headers, opener=_guarding_opener(egress.is_private_host)
         )
 
-    def _authorize(
-        self, route: Route, arguments: dict[str, Any], key: str, approval_id: str | None
-    ) -> Decision:
-        """Run policy only. The upstream call happens after this returns."""
-        from agent_action_gateway.guards.status import run_status
-
-        risk = self.registry.classify(route.action)
-        if risk == "read":
-            return Decision("allowed", "ALLOW", risk=risk)
-        if not self.approvals.available:
-            raise SafetyBlockedError("approval service unavailable")
-        if approval_id is None:
-            raise SafetyBlockedError("destructive route requires approval")
-        # authorize() consumes single-use and verifies the digest, then the
-        # caller forwards. A duplicate approval therefore cannot cause a second
-        # upstream call.
-        from agent_action_gateway.policy.locks import authorize
-
-        authorize(
-            self.approvals,
-            self.registry,
-            route.action,
-            arguments,
-            approval_id=approval_id,
-        )
-        return Decision("allowed", "ALLOW", risk=risk,
-                         evidence_status=run_status())
-
-    def _trace(self, event: str, payload: Mapping[str, Any], decision: Any = None) -> None:
-        output: dict[str, Any] = dict(payload)
-        if decision is not None:
-            output["decision"] = getattr(decision, "decision", str(decision))
+    def _trace(self, event: str, payload: Mapping[str, Any]) -> None:
         self.store.append_trace(
-            TraceEvent(self.run_id, 3, event, "gateway", redact(output), "completed"), enforcement="enforced",
+            TraceEvent(self.run_id, 3, event, "gateway", redact(dict(payload)), "completed"),
+            enforcement="enforced",
         )
+
+
+def _keys_sent(headers: Mapping[str, str]) -> tuple[str, ...]:
+    """The upstream keys in the outgoing headers, longest first."""
+    prefix = "Bearer "
+    keys = {v[len(prefix):] for v in headers.values() if v.startswith(prefix)}
+    return tuple(sorted(keys - {""}, key=len, reverse=True))
+
+
+def _hide(value: Any, keys: tuple[str, ...]) -> Any:
+    """`value` with every exact copy of a key replaced."""
+    if isinstance(value, str):
+        for key in keys:
+            value = value.replace(key, REDACTED_SECRET)
+        return value
+    if isinstance(value, Mapping):
+        return {_hide(k, keys): _hide(v, keys) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_hide(item, keys) for item in value]
+    return value
 
 
 def _checked(connection: Any, allow_private: Any) -> None:
@@ -488,7 +458,7 @@ def _guarding_opener(allow_private: Any) -> urllib.request.OpenerDirector:
         def https_open(self, req: Any) -> Any:
             return self.do_open(Secure, req)
 
-    return urllib.request.build_opener(PlainHandler, SecureHandler)
+    return urllib.request.build_opener(PlainHandler, SecureHandler, NoRedirect)
 
 
 def _forward(
@@ -504,22 +474,29 @@ def _forward(
         headers=dict(headers),
         method="POST",
     )
+    opener = opener or urllib.request.build_opener(NoRedirect)
     try:
-        with (opener.open if opener else urllib.request.urlopen)(request, timeout=20) as response:
+        with opener.open(request, timeout=20) as response:
             raw = response.read()
             status = int(response.status)
     except urllib.error.HTTPError as exc:
         raw = exc.read()
         status = int(exc.code)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        # The upstream could not be reached at all. This is not an approval or
-        # policy failure, so it must not be reported as one, and the caller
-        # still needs a reply: an unreadable action is not a completed one.
-        return 502, {"error": "upstream unreachable", "detail": str(exc)[:200]}
+    except (OSError, http.client.HTTPException) as exc:
+        # The caller always gets a reply, and it says which of the two happened.
+        if outcome_is_unknown(exc):
+            return 504, {
+                "error": "no complete answer from the upstream; the action may or may not "
+                "have happened",
+                "detail": str(exc)[:200],
+            }
+        return 502, _NotSent(error="upstream unreachable", detail=str(exc)[:200])
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        body = {"raw": raw.decode("utf-8", errors="replace")[:500]}
+        # Hidden before cutting, so a cut cannot leave part of a key behind.
+        text = _hide(raw.decode("utf-8", errors="replace"), _keys_sent(headers))
+        body = {"raw": text[:500]}
     return status, body if isinstance(body, dict) else {"data": body}
 
 
@@ -559,6 +536,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if virtual_key is None and not is_master and (
             not presented or not secrets.compare_digest(presented, self.access_token)
         ):
+            self.gateway.record_refusal(parsed.path, "no valid key")
             self._denied(401, "gateway token required")
             return
 
@@ -572,9 +550,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # would tell it which of the paths it may not use really exist.
         route = self.policy.resolve(parsed.path)
         if virtual_key is not None and (route is None or route.path not in virtual_key.routes):
+            self.gateway.record_refusal(
+                parsed.path, "route not available for this key", virtual_key.name
+            )
             self._denied(403, "route not available for this key")
             return
         if route is None:
+            self.gateway.record_refusal(parsed.path, "route not registered")
             self._denied(403, "route not registered")
             return
 
@@ -591,7 +573,6 @@ class GatewayHandler(BaseHTTPRequestHandler):
             "POST",
             parsed.path,
             payload,
-            approval_id=self.headers.get("X-Approval-Id"),
             idempotency_key=self.headers.get("Idempotency-Key"),
         )
         self._respond(result.status, result.body)
@@ -746,5 +727,4 @@ __all__ = [
     "MCP_PATH",
     "build_gateway_server",
     "VirtualKey",
-    "EnforcementContext",
 ]

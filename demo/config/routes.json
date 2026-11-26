@@ -1,12 +1,11 @@
 {
   "_comment": [
     "Gateway route file for the demo. The gateway holds the ops API key and adds",
-    "it to allowed calls; the agent never sees it. Credential mode: the proxy",
-    "already asked for approval, so the gateway does not ask again."
+    "it to allowed calls; the agent never sees it. The gateway has no approval",
+    "step: the proxy in front of it asks for approval."
   ],
   "master_key_env": "AGENT_GATEWAY_MASTER_KEY",
   "session_environment": "staging",
-  "enforce_policy": false,
   "credentials": [
     {
       "secret_name": "OPS_API_KEY",

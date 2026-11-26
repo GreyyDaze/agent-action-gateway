@@ -88,8 +88,11 @@ def run_proofs(jobs: int, *, root: Path | None = None) -> None:
         repo_root,
     )
     print("SCOPE: this library itself — no adopter's agent or data is tested.\n")
-    print(f"CRASH SAFETY: PASS | 0 dupes / {jobs} crash jobs")
-    print(f"DUPLICATE SUPPRESSION: PASS | 1 side effect / {jobs} crashed retries")
+    print(
+        f"CRASH SAFETY: PASS | 0 dupes / {jobs} crash jobs "
+        "(the provider accepts an idempotency key)"
+    )
+    print(f"DUPLICATE SUPPRESSION: PASS | 1 side effect / {jobs} crashed attempts")
     for guarantee, paths, statement in PROOFS:
         _run([sys.executable, "-m", "pytest", "-q", *paths], repo_root)
         print(f"{guarantee}: PASS | {statement}")

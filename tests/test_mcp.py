@@ -14,15 +14,16 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from agent_action_gateway.integrations import mcp_proxy
 from agent_action_gateway.integrations.gateway import (
     GatewayPolicy,
     Route,
     SafetyGateway,
 )
 from agent_action_gateway.integrations.mcp import (
+    OUTCOME_META_KEY,
     MCPToolBridge,
     route_path_for,
     tool_definitions,
@@ -65,13 +66,6 @@ class BridgeTestBase(unittest.TestCase):
                 )
             )
 
-    def _approve(self, gateway: SafetyGateway, action: str, payload: dict) -> str:
-        approval = gateway.approvals.request(
-            action, payload, datetime.now(UTC) + timedelta(minutes=5)
-        )
-        gateway.approvals.approve(approval.approval_id, "operator")
-        return approval.approval_id
-
     def _traces(self) -> list[dict]:
         return self.store.snapshot()["traces"]
 
@@ -104,30 +98,28 @@ class NamingTest(unittest.TestCase):
 
 
 class EnforcementTest(BridgeTestBase):
-    def test_a_destructive_call_without_approval_is_refused(self) -> None:
-        bridge = MCPToolBridge.from_policy(self.store, self.policy)
-        bridge.gateway._transport = self.upstream
-        result = bridge.call_tool("deploy", {"revision": 100})
-        self.assertTrue(result["isError"])
-        self.assertIn("approval", result["content"][0]["text"].lower())
-        self.assertEqual(self.upstream.calls, [])
-
-    def test_an_approved_call_forwards_exactly_once(self) -> None:
+    def test_a_destructive_call_forwards_once(self) -> None:
         gateway = SafetyGateway(self.store, self.policy, transport=self.upstream)
-        bridge = MCPToolBridge(gateway)
-        approval = self._approve(gateway, "deploy", {"revision": 100, "_idempotency_key": "k-1"})
-        result = bridge.call_tool(
-            "deploy", {"revision": 100}, approval_id=approval, idempotency_key="k-1"
-        )
+        result = MCPToolBridge(gateway).call_tool("deploy", {"revision": 100}, idempotency_key="k-1")
         self.assertFalse(result["isError"], result)
         self.assertEqual(len(self.upstream.calls), 1)
 
-    def test_a_read_needs_no_approval(self) -> None:
+    def test_a_server_error_is_marked_as_unknown_outcome(self) -> None:
         bridge = MCPToolBridge.from_policy(self.store, self.policy)
-        bridge.gateway._transport = self.upstream
-        result = bridge.call_tool("lookup", {"deploy_id": "ch_1"})
-        self.assertFalse(result["isError"], result)
-        self.assertEqual(len(self.upstream.calls), 1)
+        bridge.gateway._transport = lambda *_: (500, {"error": "boom"})
+        result = bridge.call_tool("deploy", {})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["_meta"], {OUTCOME_META_KEY: "unknown"})
+
+    def test_a_client_error_is_not_marked_as_unknown(self) -> None:
+        bridge = MCPToolBridge.from_policy(self.store, self.policy)
+        bridge.gateway._transport = lambda *_: (422, {"error": "bad ref"})
+        result = bridge.call_tool("deploy", {})
+        self.assertTrue(result["isError"])
+        self.assertNotIn("_meta", result)
+
+    def test_both_sides_agree_on_the_outcome_meta_key(self) -> None:
+        self.assertEqual(OUTCOME_META_KEY, mcp_proxy.OUTCOME_META_KEY)
 
     def test_an_unknown_tool_is_refused(self) -> None:
         bridge = MCPToolBridge.from_policy(self.store, self.policy)
@@ -140,6 +132,7 @@ class EnforcementTest(BridgeTestBase):
         key, or the bridge becomes a route-existence oracle."""
         bridge = MCPToolBridge.from_policy(self.store, self.policy)
         missing = bridge.call_tool("nope", {})["content"][0]["text"]
+        bridge.gateway.policy.session_environment = "staging"
         known = bridge.call_tool("deploy", {})["content"][0]["text"]
         # Both refuse, but for different reasons -- what must not leak is the
         # existence of a route the caller has no scope for. Here the caller is
@@ -151,62 +144,25 @@ class EnforcementTest(BridgeTestBase):
 class ParityTest(BridgeTestBase):
     """The load-bearing claim: both doors produce the same evidence."""
 
-    def _via_http(self, path: str, payload: dict, approval_id=None, key=None):
-        gateway = SafetyGateway(self.store, self.policy, transport=self.upstream)
-        return gateway.handle("POST", path, payload, approval_id=approval_id,
-                              idempotency_key=key)
+    def _both_doors(self) -> list[TraceStore]:
+        """The same refused call over HTTP and over MCP, in separate stores."""
+        self.policy.session_environment = "staging"  # the routes act on prod
+        http = SafetyGateway(self.store, self.policy, transport=self.upstream)
+        self.assertEqual(http.handle("POST", "/deploy", {"revision": 100}).status, 403)
+        second = TraceStore(Path(self._tmp.name) / "second.db")
+        bridge = MCPToolBridge.from_policy(second, self.policy)
+        bridge.gateway._transport = self.upstream
+        self.assertTrue(bridge.call_tool("deploy", {"revision": 100})["isError"])
+        self.assertEqual(self.upstream.calls, [])
+        return [self.store, second]
 
     def test_a_refused_action_writes_the_same_trace_over_both_doors(self) -> None:
-        self._via_http("/deploy", {"revision": 100})
-        http_rows = [
-            (t["event"], t["status"]) for t in self._traces()
+        rows = [
+            [(t["event"], t["status"], t["enforcement"]) for t in store.snapshot()["traces"]]
+            for store in self._both_doors()
         ]
-
-        store2 = TraceStore(Path(self._tmp.name) / "second.db")
-        bridge = MCPToolBridge.from_policy(store2, self.policy)
-        bridge.gateway._transport = self.upstream
-        bridge.call_tool("deploy", {"revision": 100})
-        mcp_rows = [
-            (t["event"], t["status"]) for t in store2.snapshot()["traces"]
-        ]
-
-        self.assertEqual(http_rows, mcp_rows)
-
-    def test_a_refused_action_is_refused_over_both_doors(self) -> None:
-        http = self._via_http("/deploy", {"revision": 100})
-        bridge = MCPToolBridge.from_policy(
-            TraceStore(Path(self._tmp.name) / "second.db"), self.policy
-        )
-        bridge.gateway._transport = self.upstream
-        mcp = bridge.call_tool("deploy", {"revision": 100})
-        self.assertGreaterEqual(http.status, 400)
-        self.assertTrue(mcp["isError"])
-
-    def test_both_doors_mark_the_row_as_enforced(self) -> None:
-        self._via_http("/deploy", {"revision": 100})
-        store2 = TraceStore(Path(self._tmp.name) / "second.db")
-        bridge = MCPToolBridge.from_policy(store2, self.policy)
-        bridge.gateway._transport = self.upstream
-        bridge.call_tool("deploy", {"revision": 100})
-        for store in (self.store, store2):
-            rows = store.snapshot()["traces"]
-            self.assertTrue(rows, "a refused action must leave evidence")
-            for row in rows:
-                self.assertEqual(row["enforcement"], "enforced")
-
-    def test_a_held_action_is_recorded_over_both_doors(self) -> None:
-        """Both doors leave the same record of a held action."""
-        self._via_http("/deploy", {"revision": 100})
-        store2 = TraceStore(Path(self._tmp.name) / "second.db")
-        bridge = MCPToolBridge.from_policy(store2, self.policy)
-        bridge.gateway._transport = self.upstream
-        bridge.call_tool("deploy", {"revision": 100})
-
-        for store in (self.store, store2):
-            held = [t for t in store.snapshot()["traces"] if t["event"] == "gateway.held"]
-            self.assertEqual(len(held), 1, store.snapshot()["traces"])
-            self.assertEqual(held[0]["output"]["action"], "deploy")
-            self.assertEqual(held[0]["output"]["path"], "/deploy")
+        self.assertEqual(rows[0], [("gateway.denied", "completed", "enforced")])
+        self.assertEqual(rows[0], rows[1])
 
 
 class TransportIndependenceTest(BridgeTestBase):

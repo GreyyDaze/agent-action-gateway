@@ -58,12 +58,13 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from agent_action_gateway.audit.receipts import OutcomeUnknown
+from agent_action_gateway.guards.no_redirect import open_without_redirects
 from agent_action_gateway.guards.redaction import redact
 from agent_action_gateway.guards.sql import is_read_only_sql
 from agent_action_gateway.policy.fuses import FuseLimits
 from agent_action_gateway.runtime.records import TraceEvent
 from agent_action_gateway.runtime.session import VALID_ENVIRONMENTS, SafetySession
-from agent_action_gateway.storage.base import Store
+from agent_action_gateway.storage.tool_pins import PinStore, definition_hash
 from agent_action_gateway.storage.traces import TraceStore
 
 SEPARATOR = "__"
@@ -76,6 +77,9 @@ APPROVAL_META_KEY = "agent-action-gateway/approval_id"
 #: system, so a retry after a crash is recognised there too. Keep in step with
 #: `INTENT_META_KEY` in mcp_server.py.
 INTENT_META_KEY = "agent-action-gateway/intent_key"
+#: Set by the gateway's /mcp on an error whose outcome is unknown (the result's
+#: `_meta`). Keep in step with `OUTCOME_META_KEY` in mcp.py.
+OUTCOME_META_KEY = "agent-action-gateway/outcome"
 #: A proxy lives as long as the agent's client keeps it. Ten minutes (the
 #: library default) would stop a normal session, so the default is longer.
 DEFAULT_LIMITS = FuseLimits(max_steps=500, max_wall_seconds=3600.0)
@@ -101,6 +105,30 @@ class DownstreamNotRun(DownstreamError):
 
 class DownstreamUnknown(DownstreamError, OutcomeUnknown):
     """The call was sent and no answer came. It may or may not have run."""
+
+
+# JSON-RPC codes that refuse a request before anything acts on it: parse error,
+# invalid request, method not found, invalid params.
+_REFUSED_CODES = (-32700, -32600, -32601, -32602)
+
+
+def _error_reply(server: str, method: str, error: Any) -> DownstreamError:
+    """What a JSON-RPC error reply says about the call.
+
+    A tool call that gets any other error, such as an internal error, may have
+    run before the error.
+    """
+    code, reason = None, error
+    if isinstance(error, dict):
+        code, reason = error.get("code"), error.get("message", error)
+    if method != "tools/call" or code in _REFUSED_CODES:
+        return DownstreamNotRun(f"{server}: {method} was rejected: {reason}")
+    return DownstreamUnknown(f"{server}: {method} answered with an error: {reason}")
+
+
+def _failed(message: Mapping[str, Any]) -> bool:
+    """Some servers send `"error": null` next to a result."""
+    return "error" in message and (message["error"] is not None or "result" not in message)
 
 
 class ToolReportedError(Exception):
@@ -365,7 +393,7 @@ def _parse_server(name: str, entry: Any) -> ServerConfig:
         command=_expand(str(command), where) if command else None,
         args=tuple(_expand(str(a), where) for a in entry.get("args", ())),
         env={str(k): _expand(str(v), where) for k, v in dict(entry.get("env", {})).items()},
-        cwd=entry.get("cwd"),
+        cwd=_expand(str(entry["cwd"]), where) if entry.get("cwd") else None,
         url=url,
         headers={str(k): _expand(str(v), where) for k, v in dict(entry.get("headers", {})).items()},
         oauth=oauth,
@@ -537,7 +565,8 @@ class StdioDownstream:
             params["_meta"] = dict(meta)
         result = self._request("tools/call", params)
         if not isinstance(result, dict):
-            raise DownstreamNotRun(f"{self.name}: unreadable tool result")
+            # The call was answered, so the tool may well have run.
+            raise DownstreamUnknown(f"{self.name}: unreadable tool result")
         return result
 
     # -- plumbing ----------------------------------------------------------
@@ -604,11 +633,8 @@ class StdioDownstream:
                     raise DownstreamUnknown(f"{self.name}: the server exited during {method}")
                 if message.get("id") != request_id:
                     continue  # a late answer to an older request
-                if "error" in message:
-                    error = message["error"] or {}
-                    raise DownstreamNotRun(
-                        f"{self.name}: {method} was rejected: {error.get('message', error)}"
-                    )
+                if _failed(message):
+                    raise _error_reply(self.name, method, message["error"])
                 return message.get("result", {})
 
 
@@ -741,7 +767,7 @@ class HttpDownstream:
             return
         request = urllib.request.Request(self.url, method="DELETE", headers=self._request_headers())
         with contextlib.suppress(Exception):
-            urllib.request.urlopen(request, timeout=5).close()  # noqa: S310
+            open_without_redirects(request, timeout=5).close()
         self._session_id = None
 
     def list_tools(self) -> list[dict[str, Any]]:
@@ -762,7 +788,8 @@ class HttpDownstream:
             params["_meta"] = dict(meta)
         result = self._request("tools/call", params)
         if not isinstance(result, dict):
-            raise DownstreamNotRun(f"{self.name}: unreadable tool result")
+            # The call was answered, so the tool may well have run.
+            raise DownstreamUnknown(f"{self.name}: unreadable tool result")
         return result
 
     # -- plumbing ----------------------------------------------------------
@@ -793,12 +820,12 @@ class HttpDownstream:
         )
         try:
             # The URL comes from the operator's config and is checked to be http(s).
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
+            with open_without_redirects(request, timeout=self.timeout) as response:
                 body = json.loads(response.read())
             if not isinstance(body, dict) or "access_token" not in body:
                 raise KeyError("access_token")
             return body
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
             # Never include the form: it holds secrets.
             raise DownstreamNotRun(
                 f"{self.name}: could not get an OAuth token ({type(exc).__name__})"
@@ -911,7 +938,7 @@ class HttpDownstream:
         )
         try:
             # The URL comes from the operator's config and is checked to be http(s).
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
+            with open_without_redirects(request, timeout=self.timeout) as response:
                 session_id = response.headers.get("Mcp-Session-Id")
                 if session_id:
                     self._session_id = session_id
@@ -920,11 +947,12 @@ class HttpDownstream:
                 content_type = response.headers.get("Content-Type", "")
                 if content_type.startswith("text/event-stream"):
                     return self._from_stream(response, request_id, method)
-                return self._unwrap(self._load(response.read()), request_id, method)
+                return self._unwrap(self._load(response.read(), method), request_id, method)
         except urllib.error.HTTPError as exc:
             detail = f"{self.name}: {method} got HTTP {exc.code}"
-            # A 5xx on a call may have come after the tool ran.
-            if exc.code >= 500 and method == "tools/call":
+            # A 5xx or a redirect on a call may have come after the tool ran.
+            # Redirects are not followed: the headers hold the server's key.
+            if (exc.code >= 500 or 300 <= exc.code < 400) and method == "tools/call":
                 raise DownstreamUnknown(detail) from exc
             raise _HttpRejected(detail, exc.code) from exc
         except urllib.error.URLError as exc:
@@ -934,22 +962,26 @@ class HttpDownstream:
             raise DownstreamUnknown(f"{self.name}: {method} failed: {reason}") from exc
         except (TimeoutError, OSError) as exc:
             raise DownstreamUnknown(f"{self.name}: {method} failed: {exc}") from exc
+        except http.client.HTTPException as exc:  # for example a reply cut off halfway
+            raise self._broken(method, f"the reply to {method} was broken ({exc!r})") from exc
 
-    def _load(self, body: bytes) -> Any:
+    def _load(self, body: bytes, method: str) -> Any:
         try:
             return json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise DownstreamNotRun(f"{self.name}: the server sent unreadable JSON") from exc
+        except ValueError as exc:  # bad JSON, or bytes that are not text
+            raise self._broken(method, "the server sent unreadable JSON") from exc
+
+    def _broken(self, method: str, what: str) -> DownstreamError:
+        """An answer that cannot be read. For a tool call the tool may have run."""
+        kind = DownstreamUnknown if method == "tools/call" else DownstreamNotRun
+        return kind(f"{self.name}: {what}")
 
     def _unwrap(self, message: Any, request_id: int, method: str) -> Any:
         items = message if isinstance(message, list) else [message]
         for item in items:
             if isinstance(item, dict) and item.get("id") == request_id:
-                if "error" in item:
-                    error = item["error"] or {}
-                    raise DownstreamNotRun(
-                        f"{self.name}: {method} was rejected: {error.get('message', error)}"
-                    )
+                if _failed(item):
+                    raise _error_reply(self.name, method, item["error"])
                 return item.get("result", {})
         raise DownstreamUnknown(f"{self.name}: no answer to {method} in the response")
 
@@ -1279,100 +1311,6 @@ def sign_in(
 # --------------------------------------------------------------------------
 
 
-def definition_hash(definition: Mapping[str, Any]) -> str:
-    """A fingerprint of everything a server says about one tool."""
-    canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _now() -> str:
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC).isoformat()
-
-
-class PinStore(Store):
-    """The definition each tool had when a person (or first use) accepted it."""
-
-    store_name = "mcp_tool_pins"
-
-    def _migrations(self) -> Any:
-        yield 1, [
-            """
-            CREATE TABLE IF NOT EXISTS mcp_tool_pins (
-                tool TEXT PRIMARY KEY,
-                server TEXT NOT NULL,
-                definition_hash TEXT,
-                pending_hash TEXT,
-                updated_at TEXT NOT NULL,
-                accepted_by TEXT
-            );
-            """
-        ]
-
-    def pinned(self, tool: str) -> str | None:
-        with self.connection() as connection:
-            row = connection.execute(
-                "SELECT definition_hash FROM mcp_tool_pins WHERE tool = ?", (tool,)
-            ).fetchone()
-        return None if row is None else row["definition_hash"]
-
-    def server_has_pins(self, server: str) -> bool:
-        with self.connection() as connection:
-            row = connection.execute(
-                "SELECT 1 AS one FROM mcp_tool_pins "
-                "WHERE server = ? AND definition_hash IS NOT NULL LIMIT 1",
-                (server,),
-            ).fetchone()
-        return row is not None
-
-    def pin(self, tool: str, server: str, digest: str, by: str) -> None:
-        with self.connection() as connection:
-            connection.execute(
-                "INSERT INTO mcp_tool_pins (tool, server, definition_hash, pending_hash, "
-                "updated_at, accepted_by) VALUES (?, ?, ?, NULL, ?, ?) "
-                "ON CONFLICT(tool) DO UPDATE SET definition_hash = excluded.definition_hash, "
-                "pending_hash = NULL, updated_at = excluded.updated_at, "
-                "accepted_by = excluded.accepted_by",
-                (tool, server, digest, _now(), by),
-            )
-
-    def hold(self, tool: str, server: str, digest: str) -> None:
-        """Record that this tool's current definition is waiting for a person."""
-        with self.connection() as connection:
-            connection.execute(
-                "INSERT INTO mcp_tool_pins (tool, server, definition_hash, pending_hash, "
-                "updated_at) VALUES (?, ?, NULL, ?, ?) "
-                "ON CONFLICT(tool) DO UPDATE SET pending_hash = excluded.pending_hash, "
-                "updated_at = excluded.updated_at",
-                (tool, server, digest, _now()),
-            )
-
-    def waiting(self) -> list[tuple[str, str]]:
-        """(tool, why) for each tool waiting for a person."""
-        with self.connection() as connection:
-            rows = connection.execute(
-                "SELECT tool, definition_hash FROM mcp_tool_pins "
-                "WHERE pending_hash IS NOT NULL ORDER BY tool"
-            ).fetchall()
-        return [
-            (row["tool"], "new tool" if row["definition_hash"] is None else "definition changed")
-            for row in rows
-        ]
-
-    def accept(self, who: str, tool: str | None = None) -> list[str]:
-        """Accept what is waiting (one tool, or all). Returns the tools accepted."""
-        names = [t for t, _ in self.waiting() if tool is None or t == tool]
-        with self.connection() as connection:
-            for name in names:
-                connection.execute(
-                    "UPDATE mcp_tool_pins SET definition_hash = pending_hash, "
-                    "pending_hash = NULL, updated_at = ?, accepted_by = ? WHERE tool = ?",
-                    (_now(), who, name),
-                )
-        return names
-
-
 # --------------------------------------------------------------------------
 # the proxy
 # --------------------------------------------------------------------------
@@ -1421,7 +1359,7 @@ def classify(
 def _result_text(payload: Any) -> str | None:
     """The redacted result, as text to keep with the receipt (None if too big)."""
     try:
-        text = json.dumps(redact(payload), default=str)
+        text = json.dumps(redact(payload, text_secrets=True), default=str)
     except (TypeError, ValueError):
         return None
     return text if len(text.encode("utf-8")) <= MAX_STORED_RESULT_BYTES else None
@@ -1458,7 +1396,7 @@ class MCPProxy:
         #: Tools hidden until a person accepts them: name -> reason.
         self.held: dict[str, str] = {}
         self._definitions: dict[str, list[dict[str, Any]]] = {}
-        self._signature: tuple[tuple[str, str], ...] = ()
+        self._signature: tuple[tuple[Any, ...], ...] = ()
         self._asks: dict[tuple[str, tuple[str, ...]], int] = {}
         self._restarts: dict[str, list[float]] = {}
         self._lock = threading.RLock()
@@ -1471,7 +1409,8 @@ class MCPProxy:
     def _rebuild(self) -> bool:
         """Rebuild the visible tools from the stored definitions.
 
-        Returns True when the set of visible tools (or any definition) changed.
+        Returns True when the visible tools changed: which there are, their
+        definitions, their risk or the arguments they require.
         """
         tools: dict[str, ProxiedTool] = {}
         held: dict[str, str] = {}
@@ -1486,7 +1425,7 @@ class MCPProxy:
                     continue
                 name = f"{server}{SEPARATOR}{real}"
                 digest = definition_hash(definition)
-                reason = self._check_pin(server, name, digest, had_pins)
+                reason = self._check_pin(server, name, digest, had_pins, definition)
                 if reason is not None:
                     held[name] = reason
                     continue
@@ -1514,21 +1453,28 @@ class MCPProxy:
                 )
         self.tools = tools
         self.held = held
-        signature = tuple(sorted((t.name, t.digest) for t in tools.values()))
+        signature = tuple(
+            (t.name, t.digest, t.risk, t.call_rule, t.required)
+            for _, t in sorted(tools.items())
+        )
         changed = signature != self._signature
         self._signature = signature
         return changed
 
-    def _check_pin(self, server: str, name: str, digest: str, had_pins: bool) -> str | None:
+    def _check_pin(
+        self, server: str, name: str, digest: str, had_pins: bool,
+        definition: Mapping[str, Any],
+    ) -> str | None:
         if self.pins is None:
             return None
         pinned = self.pins.pinned(name)
         if pinned == digest:
+            self.pins.remember(name, digest, definition)
             return None
         if pinned is None and not had_pins:
-            self.pins.pin(name, server, digest, "first use")
+            self.pins.pin(name, server, digest, "first use", definition)
             return None
-        self.pins.hold(name, server, digest)
+        self.pins.hold(name, server, digest, definition)
         return "its definition changed" if pinned is not None else "it is new on a pinned server"
 
     def _required_for(self, name: str, definition: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1693,6 +1639,8 @@ class MCPProxy:
                 meta = {INTENT_META_KEY: intent_key} if intent_key else None
                 result = downstream.call_tool(entry.tool, args, meta)
                 if result.get("isError"):
+                    if _says_outcome_unknown(result):
+                        raise DownstreamUnknown(f"{entry.server}: {_first_text(result)}")
                     raise ToolReportedError(result)
                 return result
 
@@ -1797,6 +1745,18 @@ class MCPProxy:
         with self._lock:
             for downstream in self.downstreams.values():
                 downstream.close()
+
+
+def _says_outcome_unknown(result: Mapping[str, Any]) -> bool:
+    meta = result.get("_meta")
+    return isinstance(meta, Mapping) and meta.get(OUTCOME_META_KEY) == "unknown"
+
+
+def _first_text(result: Mapping[str, Any]) -> str:
+    for block in result.get("content") or []:
+        if isinstance(block, Mapping) and block.get("type") == "text":
+            return str(block.get("text"))
+    return "the tool reported an error"
 
 
 def _error(message: str) -> dict[str, Any]:
