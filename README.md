@@ -1,6 +1,8 @@
 # Agent Action Gateway
 
 [![CI](https://github.com/GreyyDaze/agent-action-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/GreyyDaze/agent-action-gateway/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/agent-action-gateway)](https://pypi.org/project/agent-action-gateway/)
+[![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/users/GreyyDaze/packages/container/package/agent-action-gateway)
 
 **Let AI agents change real systems safely. You control what they can do, and
 you can prove what they did.**
@@ -186,7 +188,9 @@ flowchart TD
 
 </details>
 
-| Part | Use it when your agent calls | Checks | Guide |
+Your agent can connect in three ways:
+
+| Way | Use it when your agent calls | Checks | Guide |
 |---|---|---|---|
 | **Library** (`session()`) | Python functions | everything in section 6 | [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md#sessions) |
 | **MCP proxy** (`agent-gateway mcp-proxy`) | MCP tools, started as a command or reached by URL (`--http`) | everything in section 6, plus pinning | [MCP proxy guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/mcp-proxy.md) |
@@ -226,15 +230,14 @@ flowchart TD
 
 **When something goes wrong:**
 
-- **Unknown result:** a timeout, a dropped connection, a 5xx or a crash mid-call
-  may have landed, so the action is held and not run again; settle it with
-  `agent-gateway receipts`. A refused connection, a 4xx or any other error may be
-  retried, with the same intent key. Errors from Python and common HTTP libraries
-  are recognised; a tool can raise `OutcomeUnknown` for the rest. A tool that an
-  MCP server reports as failed counts as failed; the gateway behind the proxy says
-  when the outcome is unknown. An MCP protocol error is held, unless its code
-  says the request was refused
-  ([details](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md#which-failures-may-be-retried)).
+- **Unknown result** (a timeout, a dropped connection, a 5xx, a crash mid-call):
+  the action may have happened, so it is held and not run again. Check the real
+  system, then settle it with `agent-gateway receipts`.
+- **Failed** (a refused connection, a 4xx, any error not recognised as unknown):
+  it may be tried again, with the same intent key. Your tool can raise
+  `OutcomeUnknown` to have it held instead.
+- **Through the MCP proxy:** a few rules differ
+  ([which failures may be retried](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/receipt-guarantees.md#which-failures-may-be-retried)).
 - **Dead MCP server:** restarted (at most 3 times a minute), tools re-checked
   against the pins. A broken config edit keeps the last good config.
 
@@ -248,41 +251,16 @@ The approval loop and the held path, step by step:
 | Check pipeline | `engine/enforcement.py` |
 | Sessions, wrapped tools, stop-and-ask | `runtime/session.py` |
 | Approvals, limits | `policy/locks.py`, `policy/fuses.py` |
+| Collected evidence | `runtime/session.py`, `policy/locks.py` |
 | Effect claims | `audit/receipts.py`, `policy/fingerprint.py` |
 | MCP proxy, per-call risk | `integrations/mcp_proxy.py`, `guards/sql.py` |
 | Tool pinning | `storage/tool_pins.py` |
-| Dashboard | `observability/dashboard/` |
 | Gateway, key custody | `integrations/gateway.py`, `credential/` |
+| Records (SQLite, PostgreSQL) | `storage/traces.py`, `storage/postgres.py` |
 | Redaction | `guards/redaction.py` |
-
-Wrap a tool and give the agent the wrapped version:
-
-~~~python
-from agent_action_gateway import session
-
-def drop_table(table: str, intent_key: str = "") -> dict:
-    # Your real code. Pass `intent_key` to your provider as an idempotency key.
-    return {"dropped": table}
-
-with session(environment="prod") as ctx:
-    drop = ctx.tool(drop_table, action="db.drop_table", risk="destructive")
-
-    drop(table="users")                       # blocked: needs approval
-
-    approval = ctx.request_approval("db.drop_table", {"table": "users"})
-    ctx.approve(approval.approval_id, "on-call engineer")
-    drop(table="orders", approval_id=approval.approval_id)  # blocked: approval was for "users"
-    drop(table="users", approval_id=approval.approval_id)   # allowed, and only once
-~~~
-
-Your agent is any function that takes the task and the tools:
-
-~~~python
-result = ctx.run(agent, task, tools={"drop_table": drop})
-result["status"]   # "blocked" if any action was refused
-~~~
-
-More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md).
+| Dashboard | `observability/dashboard/` |
+| Release gate | `eval/gate.py`, `gate_cli.py` |
+| Bypass scanner | `observability/wiring.py` |
 
 ## 8. Technical decisions
 
@@ -291,6 +269,9 @@ More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/do
 | Unknown means destructive | a forgotten tool must not run freely | new tools need a rule or an approval |
 | Approval used once, for exact arguments | it cannot be reused for another action | a retry after a failure needs a new approval |
 | Claim the effect before running | catches a repeat after a crash | needs a store that survives restarts |
+| Hold an unclear result instead of retrying | running an action twice can do damage | a person must check and settle it |
+| Evidence collected by the checkpoint, not written by the model | a reviewer need not rely on the agent's account | only the newest 10 reads, which may not all relate to the action |
+| No secret search in the text of call arguments | the approver sees what will run | a password typed into SQL or a command is stored and shown |
 | A proxy instead of changing MCP servers | works with servers you do not control | calls that skip the proxy are not checked |
 | Keys in a separate gateway | an agent cannot leak a key it never had | one more service to run |
 | Approval only in the library and the proxy | one place that asks and checks | the gateway on its own forwards every allowed call |
@@ -366,6 +347,37 @@ pip install agent-action-gateway
 ```
 
 Or the Docker image (amd64 and arm64): `docker pull ghcr.io/greyydaze/agent-action-gateway:0.4.0`.
+
+**Use the library.** Wrap a tool and give the agent the wrapped version:
+
+~~~python
+from agent_action_gateway import session
+
+def drop_table(table: str, intent_key: str = "") -> dict:
+    # Your real code. Pass `intent_key` to your provider as an idempotency key.
+    return {"dropped": table}
+
+with session(environment="prod") as ctx:
+    drop = ctx.tool(drop_table, action="db.drop_table", risk="destructive")
+
+    drop(table="users")                       # blocked: needs approval
+
+    approval = ctx.request_approval("db.drop_table", {"table": "users"})
+    ctx.approve(approval.approval_id, "on-call engineer")
+    drop(table="orders", approval_id=approval.approval_id)  # blocked: approval was for "users"
+    drop(table="users", approval_id=approval.approval_id)   # allowed, and only once
+~~~
+
+Your agent is any function that takes the task and the tools:
+
+~~~python
+result = ctx.run(agent, task, tools={"drop_table": drop})
+result["status"]   # "blocked" if any action was refused
+~~~
+
+More: [SDK guide](https://github.com/GreyyDaze/agent-action-gateway/blob/main/docs/sdk.md).
+
+**Commands:**
 
 | To | Run |
 |---|---|
