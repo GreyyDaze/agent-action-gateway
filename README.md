@@ -7,6 +7,10 @@
 **Let AI agents change real systems safely. You control what they can do, and
 you can prove what they did.**
 
+https://github.com/user-attachments/assets/95ca66ca-6e27-4a9a-8ce5-13cbe748f931
+
+_Demo (2 min 39 sec). Also on [Jumpshare](https://jumpshare.com/share/0efWjRqlmH2PSqu3apdk)._
+
 ## 1. Overview
 
 AI agents call tools that change real systems: they delete tables, deploy code,
