@@ -116,8 +116,8 @@ def _action_of(row: Mapping[str, Any]) -> str | None:
         if isinstance(candidate, str) and candidate:
             return candidate
         if isinstance(candidate, Mapping):
-            for field in ("action", "tool", "tool_name"):
-                value = candidate.get(field)
+            for name in ("action", "tool", "tool_name"):
+                value = candidate.get(name)
                 if isinstance(value, str) and value:
                     return value
     return None
